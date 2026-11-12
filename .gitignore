@@ -1,0 +1,30 @@
+# Credentials and tokens
+*.json.bak*
+oauth_client.json
+token_cache.json
+token*.json
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+
+# Runtime state, databases, logs, captures
+*.db
+*.sqlite
+*.sqlite-journal
+*.log
+logs/
+dumps/
+captures/
+bridge.err.log
+DUMPS_ON
+
+# Backups and caches
+*.bak
+*.bak-*
+*.orig
+.cache/
+__pycache__/
+*.pyc
+.pytest_cache/
