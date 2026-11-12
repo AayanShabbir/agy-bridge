@@ -1,0 +1,102 @@
+# agy-direct
+
+A small, standalone, OpenAI-compatible HTTP bridge to Google's CloudCode
+backend. It exposes `/v1/chat/completions` and `/v1/models` on localhost so any
+OpenAI-style client can talk to it.
+
+## Read this first
+
+- **Unofficial and unsupported.** This project is not made by, endorsed by, or
+  affiliated with Google or Antigravity.
+- It calls an **undocumented** endpoint and uses an OAuth client that is not
+  issued for this project. Google may change or block it at any time.
+- You are responsible for complying with the terms of the account you use. The
+  bridge sends requests as that account.
+- **Licensing is undecided.** No license is granted yet; do not assume reuse rights.
+
+## Requirements
+
+- Python 3.9 or newer (tested with Python 3.12.13; the test suite also runs on 3.9.6).
+- No third-party packages. Standard library only.
+- A Google account that already has a CloudCode-backed refresh token on the machine
+  (see Setup, step 2).
+
+## Setup
+
+1. **Create the config directory.**
+
+   ```sh
+   mkdir -p ~/.config/agy-direct
+   chmod 700 ~/.config/agy-direct
+   ```
+
+2. **Provide the OAuth client file.** Create `~/.config/agy-direct/oauth_client.json`
+   with two keys, `client_id` and `client_secret`. Use `config.example.json` as the
+   shape, and put your own values in it. Then restrict it:
+
+   ```sh
+   chmod 600 ~/.config/agy-direct/oauth_client.json
+   ```
+
+   The bridge will not start a token refresh without this file. It fails with a clear
+   error message.
+
+3. **Refresh token.** The bridge reads a refresh token from
+   `~/.gemini/jetski-standalone-oauth-token` by default. It also checks
+   `~/.gemini/gemini-credentials.json` and any `*.json` file in `~/.config/agy-accounts/`.
+   Set `AGY_DIRECT_TOKEN_FILE` to point at a different file.
+
+4. **Run the bridge.**
+
+   ```sh
+   python3 agy_direct_bridge.py
+   ```
+
+   It listens on `127.0.0.1:8794` by default.
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AGY_DIRECT_HOME` | `~/.config/agy-direct` | Directory for `oauth_client.json`, the token cache, the signature store, logs, and dumps. |
+| `AGY_DIRECT_PORT` | `8794` | Localhost port to listen on. |
+| `AGY_DIRECT_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Refresh-token file to read. |
+| `AGY_DIRECT_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
+
+Diagnostic dumps are off unless you create the file `DUMPS_ON` inside
+`AGY_DIRECT_HOME`. The dumps can contain your prompts, so keep them private.
+
+## Using it from a client
+
+Point any OpenAI-compatible client at:
+
+```
+base_url = http://127.0.0.1:8794/v1
+api_key  = any non-empty string (the bridge does not check it)
+```
+
+Check it is up:
+
+```sh
+curl -s http://127.0.0.1:8794/health
+```
+
+`status` is `ok` when a token can be obtained. It is `degraded` otherwise.
+
+## Tests
+
+The tests are offline. They use temporary directories and never read real
+credentials or make network calls.
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+## Layout
+
+```
+agy_direct_bridge.py   the bridge (single file, stdlib only)
+tests/test_bridge.py   offline unit and HTTP tests
+config.example.json    shape of oauth_client.json, with placeholder values
+.env.example           documented environment variables
+```
