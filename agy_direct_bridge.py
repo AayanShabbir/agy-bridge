@@ -21,7 +21,8 @@ Serves: GET /health, GET /v1/models, POST /v1/chat/completions (stream + non-str
 OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thought>
 prefix only when asked (AGY_DIRECT_THOUGHTS=1), otherwise skipped.
 """
-import hashlib, json, os, time, threading, queue, re, sys, urllib.request, urllib.parse
+from collections import OrderedDict
+import atexit, copy, gzip, hashlib, http.client, io, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Config dir holds oauth_client.json, token_cache.json, signatures.db, logs and dumps.
@@ -41,14 +42,17 @@ URL = f"https://{HOST}/v1internal:streamGenerateContent?alt=sse"
 PROJECT = "aicode-consumers"
 UA = "antigravity/cli/1.4.0 (aidev_client; os_type=darwin; arch=arm64)"
 # Fallback only, used if the live catalog fetch fails. Advertised catalog is
-# restricted to Gemini 3.8 Flash, Claude Sonnet 5.5, and Gemini 4 Argon.
+# restricted to Gemini 3.8 Flash, Claude Sonnet 5.5, Gemini 4 Argon, Hydrogen and Neon.
 STATIC_MODELS = ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
-                 "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
+                 "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+                 "gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered-xhigh", "gemini-4-hydrogen-sonar",
+                 "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+                 "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", "gemini-3.8-flash-tiered",
                  "claude-sonnet-5-5", "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low"]
 MODELS = list(STATIC_MODELS)  # fallback; replaced by the live upstream catalog
 MODELS_REFRESH_S = 6 * 3600
 _MODELS_LOCK = threading.Lock()
-CATALOG_PREFIXES = ("gemini-3.8-flash", "claude-sonnet-5-5", "gemini-4-argon")
+CATALOG_PREFIXES = ("gemini-3.8-flash", "claude-sonnet-5-5", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon")
 
 def catalog_id_allowed(mid):
     """Picker/catalog allowlist. Unlisted request ids still pass through to upstream."""
@@ -59,16 +63,16 @@ def catalog_id_allowed(mid):
 
 def fetch_upstream_models():
     """Model IDs AGY currently serves (fetchAvailableModels), image-only models excluded."""
-    req = urllib.request.Request(
-        f"https://{HOST}/v1internal:fetchAvailableModels",
-        data=json.dumps({"project": PROJECT}).encode(),
-        headers={"Authorization": f"Bearer {get_access_token()}", "User-Agent": UA,
-                 "Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = json.load(r)
+    data = _cloud_post(
+        "/v1internal:fetchAvailableModels",
+        {"project": PROJECT},
+        headers={"Authorization": f"Bearer {get_access_token()}", "User-Agent": UA, "Content-Type": "application/json"},
+        timeout=30,
+    )
     ids = {m for m in (data.get("models") or {})
            if "image" not in m and not m.startswith(("chat_", "tab_"))}
     ids |= set(MODEL_ALIASES)  # alias names clients already use stay listed
+    ids |= set(STATIC_MODELS)
     ids = sorted(m for m in ids if catalog_id_allowed(m))
     if len(ids) < 3:
         raise RuntimeError(f"catalog too small ({len(ids)} ids)")
@@ -121,46 +125,116 @@ _tok_lock = threading.Lock()
 # Google requires a thoughtSignature on every functionCall round-trip, but OpenAI-format
 # clients (Hermes) don't know it exists. Cache signatures by tool_call id when we emit
 # them, and re-inject them when the client sends the tool result back. Transparent.
-SIG_CACHE = {}
+SIG_CACHE = OrderedDict()
+SIG_CACHE_MAX = 4096
 SIG_LOCK = threading.Lock()
+_SIG_DB_LOCK = threading.Lock()
+_SIG_CONN = None
+_SIG_CONN_PATH = None
 SIG_DB = os.path.join(CONFIG_DIR, "signatures.db")
 
 def _sig_db():
-    import sqlite3
-    con = sqlite3.connect(SIG_DB, timeout=10)
-    con.execute("CREATE TABLE IF NOT EXISTS sigs (id TEXT PRIMARY KEY, sig TEXT NOT NULL, ts REAL NOT NULL)")
-    return con
+    global _SIG_CONN, _SIG_CONN_PATH
+    if _SIG_CONN is not None and _SIG_CONN_PATH == SIG_DB:
+        return _SIG_CONN
+    if _SIG_CONN is not None:
+        try:
+            _SIG_CONN.close()
+        except Exception:
+            pass
+        _SIG_CONN = None
+    db_dir = os.path.dirname(SIG_DB)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    con = sqlite3.connect(SIG_DB, timeout=10, check_same_thread=False)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("CREATE TABLE IF NOT EXISTS sigs (id TEXT PRIMARY KEY, sig TEXT NOT NULL, ts REAL NOT NULL)")
+        con.commit()
+    except Exception:
+        con.close()
+        raise
+    _SIG_CONN = con
+    _SIG_CONN_PATH = SIG_DB
+    return _SIG_CONN
+
+def _sig_close():
+    global _SIG_CONN, _SIG_CONN_PATH
+    with _SIG_DB_LOCK:
+        if _SIG_CONN is not None:
+            try:
+                _SIG_CONN.close()
+            except Exception:
+                pass
+            _SIG_CONN = None
+            _SIG_CONN_PATH = None
+
+atexit.register(_sig_close)
+
+def _sig_cache_set(tc_id, sig):
+    with SIG_LOCK:
+        if tc_id in SIG_CACHE:
+            SIG_CACHE.move_to_end(tc_id)
+        SIG_CACHE[tc_id] = sig
+        while len(SIG_CACHE) > SIG_CACHE_MAX:
+            SIG_CACHE.popitem(last=False)
 
 def sig_put(tc_id, sig):
     """Persist a thoughtSignature so it survives bridge restarts.
     In-memory alone is NOT enough: a restart mid-conversation loses every
     signature and the next tool-result turn fails upstream with 400."""
     if not tc_id or not sig: return
-    with SIG_LOCK:
-        SIG_CACHE[tc_id] = sig
+    _sig_cache_set(tc_id, sig)
     try:
-        con = _sig_db()
-        con.execute("INSERT OR REPLACE INTO sigs (id, sig, ts) VALUES (?,?,?)", (tc_id, sig, time.time()))
-        con.commit(); con.close()
+        with _SIG_DB_LOCK:
+            con = _sig_db()
+            con.execute("INSERT OR REPLACE INTO sigs (id, sig, ts) VALUES (?,?,?)", (tc_id, sig, time.time()))
+            con.commit()
+    except Exception:
+        pass
+
+def sig_put_batch(pairs):
+    rows = [(tc_id, sig, time.time()) for tc_id, sig in pairs if tc_id and sig]
+    if not rows:
+        return
+    for tc_id, sig, _ in rows:
+        _sig_cache_set(tc_id, sig)
+    try:
+        with _SIG_DB_LOCK:
+            con = _sig_db()
+            con.executemany("INSERT OR REPLACE INTO sigs (id, sig, ts) VALUES (?,?,?)", rows)
+            con.commit()
     except Exception:
         pass
 
 def sig_get(tc_id):
     with SIG_LOCK:
         v = SIG_CACHE.get(tc_id)
-    if v: return v
+        if v is not None:
+            SIG_CACHE.move_to_end(tc_id)
+            return v
     try:
-        con = _sig_db()
-        row = con.execute("SELECT sig FROM sigs WHERE id=?", (tc_id,)).fetchone()
+        with _SIG_DB_LOCK:
+            con = _sig_db()
+            row = con.execute("SELECT sig FROM sigs WHERE id=?", (tc_id,)).fetchone()
         if row:
-            with SIG_LOCK:
-                SIG_CACHE[tc_id] = row[0]
-            con.close()
+            _sig_cache_set(tc_id, row[0])
             return row[0]
-        con.close()
     except Exception:
         pass
     return ""
+
+def sig_prune(max_age_days=7):
+    cutoff = time.time() - (max_age_days * 86400)
+    try:
+        with _SIG_DB_LOCK:
+            con = _sig_db()
+            cur = con.execute("DELETE FROM sigs WHERE ts < ?", (cutoff,))
+            con.commit()
+            return cur.rowcount
+    except Exception:
+        return 0
 
 def _sig_touch_mem(tc_id, sig):
     """Record a signature SEEN in an upstream response (so restarts don't matter)."""
@@ -212,12 +286,24 @@ def load_oauth_client():
         raise RuntimeError(f"{OAUTH_FILE} must be a JSON object with 'client_id' and 'client_secret' keys")
     return client
 
+def _invalidate_token(expected_token=None):
+    with _tok_lock:
+        if expected_token is not None and _tok.get("access_token") not in (None, expected_token):
+            return
+        _tok["access_token"] = None
+        _tok["expires"] = 0
+        try:
+            os.unlink(TOKEN_CACHE)
+        except OSError:
+            pass
+
 def get_access_token():
     with _tok_lock:
         if _tok["access_token"] and time.time() < _tok["expires"] - 120:
             return _tok["access_token"]
         try:
-            cached = json.load(open(TOKEN_CACHE))
+            with open(TOKEN_CACHE) as f:
+                cached = json.load(f)
             if time.time() < cached.get("expires", 0) - 120:
                 _tok.update(cached)
                 return cached["access_token"]
@@ -228,48 +314,287 @@ def get_access_token():
         data = urllib.parse.urlencode({
             "client_id": client["client_id"], "client_secret": client["client_secret"],
             "refresh_token": rt, "grant_type": "refresh_token"}).encode()
-        r = urllib.request.urlopen(urllib.request.Request(
-            "https://oauth2.googleapis.com/token", data=data, method="POST"), timeout=30)
-        o = json.load(r)
+        req = urllib.request.Request("https://oauth2.googleapis.com/token", data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            o = json.load(r)
         tok = {"access_token": o["access_token"], "expires": time.time() + o.get("expires_in", 3600)}
         _tok.update(tok)
+        tmp_path = None
         try:
-            json.dump(tok, open(TOKEN_CACHE, "w"))
+            cache_dir = os.path.dirname(TOKEN_CACHE) or "."
+            os.makedirs(cache_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=cache_dir, prefix=".token_cache_", suffix=".tmp", delete=False) as tf:
+                tmp_path = tf.name
+                json.dump(tok, tf)
+            os.replace(tmp_path, TOKEN_CACHE)
         except Exception:
-            pass
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
         return tok["access_token"]
 
-def sse_frames(resp_bytes):
-    for m in re.finditer(rb"data: (\{.*?\})\r?\n\r?\n", resp_bytes, re.S):
-        try:
-            yield json.loads(m.group(1))
-        except Exception:
-            continue
+def _parse_sse_frame(frame_bytes):
+    data_lines = []
+    for line in frame_bytes.splitlines():
+        if line.startswith(b"data:"):
+            val = line[5:]
+            if val.startswith(b" "):
+                val = val[1:]
+            data_lines.append(val)
+    if not data_lines:
+        return None
+    payload = b"\n".join(data_lines).strip()
+    if not payload.startswith(b"{"):
+        return None
+    try:
+        return json.loads(payload)
+    except Exception:
+        return None
 
 def parse_sse_stream(resp):
-    """Incremental SSE reader from a file-like response."""
-    buf = b""
+    """Incremental O(N) SSE reader from a file-like response."""
+    buf = bytearray()
+    scan_from = 0
+    read_fn = resp.read1 if hasattr(resp, "read1") else resp.read
     while True:
-        chunk = resp.read(4096)
+        chunk = read_fn(65536)
         if not chunk:
             break
-        buf += chunk
+        buf.extend(chunk)
+        pos = 0
         while True:
-            m = re.search(rb"data: (\{.*?\})\r?\n\r?\n", buf, re.S)
-            if not m:
+            i_crlf = buf.find(b"\r\n\r\n", scan_from)
+            i_lf = buf.find(b"\n\n", scan_from)
+            if i_crlf != -1 and (i_lf == -1 or i_crlf < i_lf):
+                sep_idx, sep_len = i_crlf, 4
+            elif i_lf != -1:
+                sep_idx, sep_len = i_lf, 2
+            else:
+                scan_from = max(pos, len(buf) - 3)
                 break
+            obj = _parse_sse_frame(buf[pos:sep_idx])
+            if obj is not None:
+                yield obj
+            pos = sep_idx + sep_len
+            scan_from = pos
+        if pos:
+            del buf[:pos]
+            scan_from = max(0, scan_from - pos)
+    if buf:
+        obj = _parse_sse_frame(buf)
+        if obj is not None:
+            yield obj
+
+_POOL = []
+_POOL_LOCK = threading.Lock()
+_POOL_MAX = 8
+_POOL_IDLE_TTL = 55.0
+_RETRYABLE_NET = (
+    http.client.RemoteDisconnected,
+    BrokenPipeError,
+    ConnectionResetError,
+    ssl.SSLEOFError,
+    TimeoutError,
+    http.client.CannotSendRequest,
+    http.client.BadStatusLine,
+)
+
+def _pool_get(timeout):
+    now = time.monotonic()
+    stale = []
+    chosen = None
+    with _POOL_LOCK:
+        while _POOL:
+            conn, ts = _POOL.pop()
+            if now - ts > _POOL_IDLE_TTL:
+                stale.append(conn)
+                continue
+            chosen = conn
+            break
+    for c in stale:
+        _pool_close(c)
+    if chosen is not None:
+        chosen.timeout = timeout
+        if chosen.sock is not None:
+            chosen.sock.settimeout(timeout)
+        return chosen, True
+    return http.client.HTTPSConnection(HOST, timeout=timeout), False
+
+def _pool_put(conn):
+    if conn is None or conn.sock is None:
+        return
+    try:
+        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+    evicted = None
+    with _POOL_LOCK:
+        if len(_POOL) < _POOL_MAX:
+            _POOL.append((conn, time.monotonic()))
+            return
+        evicted = conn
+    _pool_close(evicted)
+
+def _pool_close(conn):
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+class _PooledResponse:
+    def __init__(self, conn, resp):
+        self._conn = conn
+        self._resp = resp
+        self._eof = False
+        self._done = False
+        self.status = resp.status
+        self.reason = resp.reason
+        self.headers = resp.headers
+
+    def _finish(self):
+        if self._done:
+            return
+        self._done = True
+        if self._eof and self._resp.isclosed() and not self._resp.will_close:
+            _pool_put(self._conn)
+        else:
             try:
-                yield json.loads(m.group(1))
+                self._resp.close()
             except Exception:
                 pass
-            buf = buf[m.end():]
+            _pool_close(self._conn)
+        self._conn = None
+
+    def read1(self, n=65536):
+        try:
+            data = self._resp.read1(n)
+        except Exception:
+            self._eof = False
+            self._finish()
+            raise
+        if not data or self._resp.isclosed():
+            self._eof = True
+            self._finish()
+        return data
+
+    def read(self, n=-1):
+        try:
+            data = self._resp.read(n)
+        except Exception:
+            self._eof = False
+            self._finish()
+            raise
+        if n is None or n < 0 or not data or self._resp.isclosed():
+            self._eof = True
+            self._finish()
+        return data
+
+    def close(self):
+        self._finish()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+def _maybe_gzip(body_bytes, headers):
+    hdrs = dict(headers or {})
+    if body_bytes and len(body_bytes) >= 1024 and not any(k.lower() == "content-encoding" for k in hdrs):
+        body_bytes = gzip.compress(body_bytes, compresslevel=1)
+        hdrs["Content-Encoding"] = "gzip"
+    return body_bytes, hdrs
+
+def _cloud_request(method, path, body_bytes, headers, timeout):
+    hdrs = dict(headers or {})
+    hdrs["Connection"] = "keep-alive"
+    for attempt in range(2):
+        conn, reused = _pool_get(timeout)
+        try:
+            if getattr(conn, "sock", None) is None and hasattr(conn, "connect"):
+                conn.connect()
+                if getattr(conn, "sock", None) is not None:
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+            conn.request(method, path, body=body_bytes, headers=hdrs)
+            resp = conn.getresponse()
+            return conn, resp
+        except _RETRYABLE_NET:
+            _pool_close(conn)
+            if reused and attempt == 0:
+                continue
+            raise
+        except Exception:
+            _pool_close(conn)
+            raise
+    raise RuntimeError("unreachable")
+
+def _cloud_post_raw(path, body_bytes, headers=None, timeout=30):
+    body_bytes, hdrs = _maybe_gzip(body_bytes, headers)
+    conn, resp = _cloud_request("POST", path, body_bytes, hdrs, timeout)
+    try:
+        raw = resp.read()
+    except Exception:
+        _pool_close(conn)
+        raise
+    if resp.will_close:
+        _pool_close(conn)
+    else:
+        _pool_put(conn)
+    return resp.status, resp.reason, resp.headers, raw
+
+def _cloud_post(path, payload, headers=None, timeout=30):
+    body = json.dumps(payload, separators=(",", ":")).encode() if not isinstance(payload, (bytes, bytearray)) else bytes(payload)
+    hdrs = {"User-Agent": UA, "Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    status, reason, resp_hdrs, raw = _cloud_post_raw(path, body, headers=hdrs, timeout=timeout)
+    if status >= 400:
+        raise urllib.error.HTTPError(f"https://{HOST}{path}", status, reason, resp_hdrs, io.BytesIO(raw))
+    return json.loads(raw)
+
+def _cloud_stream(path, body_bytes, headers=None, timeout=180):
+    body_bytes, hdrs = _maybe_gzip(body_bytes, headers)
+    conn, resp = _cloud_request("POST", path, body_bytes, hdrs, timeout)
+    if resp.status >= 400:
+        try:
+            raw = resp.read()
+        except Exception:
+            raw = b""
+            _pool_close(conn)
+        else:
+            if resp.will_close:
+                _pool_close(conn)
+            else:
+                _pool_put(conn)
+        raise urllib.error.HTTPError(f"https://{HOST}{path}", resp.status, resp.reason, resp.headers, io.BytesIO(raw))
+    return _PooledResponse(conn, resp)
 
 def call_upstream(body_bytes, timeout=180):
-    at = get_access_token()
-    req = urllib.request.Request(URL, data=body_bytes, headers={
-        "Authorization": f"Bearer {at}", "User-Agent": UA,
-        "Content-Type": "application/json"}, method="POST")
-    return urllib.request.urlopen(req, timeout=timeout)
+    for attempt in range(2):
+        at = get_access_token()
+        try:
+            return _cloud_stream(
+                "/v1internal:streamGenerateContent?alt=sse",
+                body_bytes,
+                headers={"Authorization": f"Bearer {at}", "User-Agent": UA, "Content-Type": "application/json"},
+                timeout=timeout,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                _invalidate_token(at)
+                continue
+            raise
+    raise RuntimeError("unreachable")
 
 # ---- OpenAI request -> CloudCode request mapping ----
 
@@ -362,6 +687,9 @@ def map_messages(messages, tools, tool_choice, model=""):
     tool results appear as user functionResponse parts."""
     _is_claude = "claude" in (model or "").lower()
     system_parts, contents = [], []
+    tc_names = {}
+    seen_fn_names = set()
+    seen_tc_ids = set()
     for msg in messages:
         role = msg.get("role")
         content = msg.get("content")
@@ -375,17 +703,25 @@ def map_messages(messages, tools, tool_choice, model=""):
             parts = list(_content_to_parts(content))
             for tc in msg.get("tool_calls") or []:
                 fn = tc.get("function", {})
+                tc_id = tc.get("id")
+                fn_name = fn.get("name")
+                if tc_id and fn_name:
+                    tc_names[tc_id] = fn_name
+                if fn_name:
+                    seen_fn_names.add(fn_name)
+                if tc_id:
+                    seen_tc_ids.add(tc_id)
                 try:
                     args = json.loads(fn.get("arguments") or "{}")
                 except Exception:
                     args = {}
-                sig = tc.get("thoughtSignature") or sig_get(tc.get("id"))
-                fc_part = {"functionCall": {"name": fn.get("name"), "args": args}}
-                if _is_claude and tc.get("id"):
+                sig = tc.get("thoughtSignature") or sig_get(tc_id)
+                fc_part = {"functionCall": {"name": fn_name, "args": args}}
+                if _is_claude and tc_id:
                     # Claude-on-Vertex needs a tool_use.id on every replayed call
                     # (upstream 400 'messages.N.content.0.tool_use.id: Field required').
                     # It must match the functionResponse id of the same turn.
-                    fc_part["functionCall"]["id"] = tc.get("id")
+                    fc_part["functionCall"]["id"] = tc_id
                 if sig:
                     fc_part["thoughtSignature"] = sig
                 parts.append(fc_part)
@@ -397,14 +733,10 @@ def map_messages(messages, tools, tool_choice, model=""):
             except Exception:
                 result = {"result": content}
             result = _sanitize_function_response(result)
-            fr = {"name": msg.get("name") or msg.get("tool_call_id") or "tool", "response": result}
             tool_id = msg.get("tool_call_id")
-            called = any(
-                part.get("functionCall", {}).get("name") == fr["name"]
-                or (tool_id and part.get("functionCall", {}).get("id") == tool_id)
-                for turn in reversed(contents) if turn.get("role") == "model"
-                for part in turn.get("parts", [])
-            )
+            fn_name = msg.get("name") or (tc_names.get(tool_id) if tool_id else None) or tool_id or "tool"
+            fr = {"name": fn_name, "response": result}
+            called = (fr["name"] in seen_fn_names) or (bool(tool_id) and tool_id in seen_tc_ids)
             if not called:
                 contents.append({"role": "user", "parts": [{"text": f"[Observed output of {fr['name']}]: {json.dumps(result)}"}]})
                 continue
@@ -519,14 +851,53 @@ def _clean_schema(node):
     return out
 
 
+_TOOL_SCHEMA_CACHE = OrderedDict()
+_TOOL_SCHEMA_CACHE_MAX = 32
+_TOOL_SCHEMA_LOCK = threading.Lock()
+
+
+def _clean_cc_tools(tools, is_claude):
+    if not tools:
+        return None
+    key = (
+        bool(is_claude),
+        hashlib.blake2b(
+            json.dumps(tools, sort_keys=True, separators=(",", ":")).encode(),
+            digest_size=16,
+        ).digest(),
+    )
+    with _TOOL_SCHEMA_LOCK:
+        cached = _TOOL_SCHEMA_CACHE.get(key)
+        if cached is not None:
+            _TOOL_SCHEMA_CACHE.move_to_end(key)
+            return copy.deepcopy(cached)
+    decls = []
+    for t in tools:
+        fn = t.get("function", t)
+        raw_params = fn.get("parameters", {"type": "object", "properties": {}})
+        if is_claude:
+            cleaned = _clean_schema(_claude_safe_schema(copy.deepcopy(raw_params or {})))
+        else:
+            cleaned = _clean_schema(raw_params or {"type": "object"})
+        decls.append({
+            "name": fn.get("name"),
+            "description": fn.get("description", ""),
+            "parameters": cleaned,
+        })
+    cc_tools = [{"functionDeclarations": decls}]
+    with _TOOL_SCHEMA_LOCK:
+        if key in _TOOL_SCHEMA_CACHE:
+            _TOOL_SCHEMA_CACHE.move_to_end(key)
+        _TOOL_SCHEMA_CACHE[key] = cc_tools
+        while len(_TOOL_SCHEMA_CACHE) > _TOOL_SCHEMA_CACHE_MAX:
+            _TOOL_SCHEMA_CACHE.popitem(last=False)
+    return copy.deepcopy(cc_tools)
+
+
 def build_request(model, messages, tools, tool_choice, stream, request_id, params=None):
-    contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
-    if cc_tools and "claude" in (model or "").lower():
-        for decl in cc_tools[0].get("functionDeclarations", []):
-            decl["parameters"] = _clean_schema(_claude_safe_schema(decl.get("parameters") or {}))
-    elif cc_tools:
-        for decl in cc_tools[0].get("functionDeclarations", []):
-            decl["parameters"] = _clean_schema(decl.get("parameters") or {"type": "object"})
+    is_claude = "claude" in (model or "").lower()
+    contents, system_parts, _ = map_messages(messages, None, tool_choice, model=model)
+    cc_tools = _clean_cc_tools(tools, is_claude) if tools else None
     request = {"contents": contents}
     if system_parts:
         request["systemInstruction"] = {"role": "user", "parts": [{"text": "\n\n".join(system_parts)}]}
@@ -536,7 +907,7 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
     _m_low = (model or "").lower()
     if _budget is not None:
         gc = {"thinkingConfig": {"includeThoughts": True, "thinkingBudget": _budget}}
-    elif _m_low.endswith("-high"):
+    elif _m_low.endswith(("-high", "-xhigh")):
         gc = {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "HIGH"}}
     elif _m_low.endswith("-medium") or _m_low in ("gemini-4-argon", "claude-sonnet-5-5"):
         gc = {"thinkingConfig": {"includeThoughts": True, "thinkingLevel": "MEDIUM"}}
@@ -611,10 +982,18 @@ class Handler(BaseHTTPRequestHandler):
                 ok = True
             except Exception:
                 pass
-            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-direct", "requests": _STATS["requests"], "last_ts": _STATS["last_ts"], "errors": _STATS["errors"],                              "models": MODELS, "port": PORT})
+            with _STATS_LOCK:
+                reqs = _STATS["requests"]
+                last_ts = _STATS["last_ts"]
+                errs = _STATS["errors"]
+            with _MODELS_LOCK:
+                models = list(MODELS)
+            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-direct", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT})
         elif self.path == "/v1/models":
+            with _MODELS_LOCK:
+                models = list(MODELS)
             self._json(200, {"object": "list", "data": [
-                {"id": m, "object": "model", "owned_by": "agy-direct"} for m in MODELS]})
+                {"id": m, "object": "model", "owned_by": "agy-direct"} for m in models]})
         else:
             self._json(404, {"error": {"message": "not found"}})
     def do_POST(self):
@@ -632,11 +1011,12 @@ class Handler(BaseHTTPRequestHandler):
         with _STATS_LOCK:
             _STATS['requests'] += 1
             _STATS['last_ts'] = time.time()
-        print(f"REQ {_STATS['requests']} model={model} stream={stream}", flush=True)
-        rid = f"direct-{int(time.time()*1000)}-{os.getpid()}"
+            req_num = _STATS['requests']
+        print(f"REQ {req_num} model={model} stream={stream}", flush=True)
+        rid = f"direct-{int(time.time()*1000)}-{os.getpid()}-{req_num}"
         req = build_request(model, body.get("messages") or [], body.get("tools"),
                             body.get("tool_choice"), stream, rid, params=body)
-        payload = json.dumps(req).encode()
+        payload = json.dumps(req, separators=(",", ":")).encode()
         if os.path.exists(DUMP_SENTINEL):
             try:
                 os.makedirs(DUMP_DIR, exist_ok=True)
@@ -648,7 +1028,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             resp = call_upstream(payload)
         except urllib.error.HTTPError as e:
-            err = e.read().decode("utf-8", "replace")[:2000]
+            try:
+                err = e.read().decode("utf-8", "replace")[:2000]
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
             logerr(f"upstream {e.code}: {err[:1000]}")
             # Graceful degradation: a historical functionCall with no recoverable
             # thoughtSignature can never succeed. Degrade tool parts to text so the
@@ -659,21 +1045,35 @@ class Handler(BaseHTTPRequestHandler):
                                          body.get("tool_choice"), stream, rid + "-degraded", params=body)
                     _degrade_tool_parts(req2)
                     logerr("retrying with degraded tool parts (unsigned history)")
-                    resp = call_upstream(json.dumps(req2).encode())
+                    resp = call_upstream(json.dumps(req2, separators=(",", ":")).encode())
                 except urllib.error.HTTPError as e2:
-                    err2 = e2.read().decode("utf-8", "replace")[:300]
+                    with _STATS_LOCK:
+                        _STATS['errors'] += 1
+                    try:
+                        err2 = e2.read().decode("utf-8", "replace")[:300]
+                    finally:
+                        try:
+                            e2.close()
+                        except Exception:
+                            pass
                     logerr(f"degraded retry failed {e2.code}: {err2[:200]}")
                     self._json(502, {"error": {"message": f"upstream {e2.code}: {err2}", "type": "upstream_error"}})
                     return
                 except Exception as ex:
+                    with _STATS_LOCK:
+                        _STATS['errors'] += 1
                     logerr(f"degraded retry error: {ex!r}")
                     self._json(502, {"error": {"message": f"upstream: {ex}", "type": "upstream_error"}})
                     return
             else:
+                with _STATS_LOCK:
+                    _STATS['errors'] += 1
                 self._json(e.code if e.code in (429, 503) else 502, {
                     "error": {"message": f"upstream {e.code}: {err}", "type": "upstream_error"}})
                 return
         except Exception as e:
+            with _STATS_LOCK:
+                _STATS['errors'] += 1
             self._json(502, {"error": {"message": f"upstream: {e}", "type": "upstream_error"}})
             return
 
@@ -718,14 +1118,19 @@ class Handler(BaseHTTPRequestHandler):
                          "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]})
                 elif texts:
                     full_text.extend(texts)
+                pending_sigs = []
                 for i, fc in enumerate(fcs):
                     tc = {"id": f"call_{os.urandom(16).hex()}", "type": "function",
                           "function": {"name": fc.get("name"), "arguments": json.dumps(fc.get("args") or {})}, "thoughtSignature": fc.get("_thoughtSignature") or ""}
-                    sig_put(tc["id"], tc["thoughtSignature"])
+                    if tc["thoughtSignature"]:
+                        _sig_cache_set(tc["id"], tc["thoughtSignature"])
+                        pending_sigs.append((tc["id"], tc["thoughtSignature"]))
                     tool_calls.append(tc)
                     if stream:
                         sse({"id": cmpl_id, "object": "chat.completion.chunk", "created": created, "model": model,
                              "choices": [{"index": 0, "delta": {"tool_calls": [{"index": len(tool_calls)-1, **tc}]}, "finish_reason": None}]})
+                if pending_sigs:
+                    sig_put_batch(pending_sigs)
 
             final_content = "".join(full_text)
             _est_pt = sum(len(str(m.get("content") or "")) for m in (body.get("messages") or [])) // 4
@@ -767,19 +1172,33 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
+            with _STATS_LOCK:
+                _STATS['errors'] += 1
             try:
                 if not stream:
                     self._json(502, {"error": {"message": f"stream: {e}", "type": "upstream_error"}})
+            except Exception:
+                pass
+        finally:
+            try:
+                resp.close()
             except Exception:
                 pass
 
 class ThreadingHTTPServerAll(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
 
 if __name__ == "__main__":
     os.makedirs(os.path.dirname(TOKEN_CACHE), exist_ok=True)
     print(f"agy-direct bridge on :{PORT} thoughts={THINKING}", flush=True)
-    refresh_models()
+    srv = ThreadingHTTPServerAll(("127.0.0.1", PORT), Handler)
+    threading.Thread(target=refresh_models, daemon=True).start()
     threading.Thread(target=_models_loop, daemon=True).start()
-    ThreadingHTTPServerAll(("127.0.0.1", PORT), Handler).serve_forever()
+    threading.Thread(target=sig_prune, daemon=True).start()
+    srv.serve_forever()
