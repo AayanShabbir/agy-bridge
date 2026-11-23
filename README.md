@@ -21,6 +21,32 @@ OpenAI-style client can talk to it.
 - A Google account that already has a CloudCode-backed refresh token on the machine
   (see Setup, step 2).
 
+## Release install and upgrade
+
+No build step or third-party dependencies are required; GitHub release source
+archives contain the runnable modules.
+
+1. **Install.** Download and extract the release archive, then keep both runtime
+   modules side-by-side in the same directory (for example
+   `~/.local/share/agy-bridge-neon`):
+
+   ```sh
+   mkdir -p ~/.local/share/agy-bridge-neon
+   cp agy_bridge.py agy_tool_schema.py ~/.local/share/agy-bridge-neon/
+   ```
+
+   `agy_bridge.py` imports `agy_tool_schema` from the same directory at startup.
+
+2. **Keep local state separate.** Store `oauth_client.json`, `token_cache.json`,
+   `signatures.db*`, logs, and dumps in `AGY_BRIDGE_HOME` (default
+   `~/.config/agy-bridge`), outside the code directory. If you run this
+   alongside another bridge instance, set distinct `AGY_BRIDGE_HOME` and
+   `AGY_BRIDGE_PORT` values for each.
+
+3. **Upgrade.** Extract the new release archive, overwrite both
+   `agy_bridge.py` and `agy_tool_schema.py` together in your install directory,
+   and restart the bridge. State in `AGY_BRIDGE_HOME` is preserved.
+
 ## Setup
 
 1. **Create the config directory.**

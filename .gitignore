@@ -11,7 +11,12 @@ token*.json
 
 # Runtime state, databases, logs, captures
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite-journal
 *.log
 logs/
