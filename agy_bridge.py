@@ -22,8 +22,17 @@ OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thoug
 prefix only when asked (AGY_BRIDGE_THOUGHTS=1), otherwise skipped.
 """
 from collections import OrderedDict
-import atexit, copy, gzip, hashlib, http.client, io, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import atexit, gzip, hashlib, http.client, io, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from agy_tool_schema import (
+    SCHEMA_KEEP as _SCHEMA_KEEP,
+    claude_safe_schema as _claude_safe_schema,
+    clean_cc_tools as _clean_cc_tools,
+    clean_schema as _clean_schema,
+)
+
+# ---- Configuration & model catalog ----
 
 # Config dir holds oauth_client.json, token_cache.json, signatures.db, logs and dumps.
 def _config_dir(env=None):
@@ -121,6 +130,8 @@ _STATS = {'requests': 0, 'last_ts': 0, 'errors': 0}
 _STATS_LOCK = threading.Lock()
 
 _tok_lock = threading.Lock()
+
+# ---- Thought signature store (in-memory LRU + SQLite WAL) ----
 
 # Google requires a thoughtSignature on every functionCall round-trip, but OpenAI-format
 # clients (Hermes) don't know it exists. Cache signatures by tool_call id when we emit
@@ -240,6 +251,8 @@ def _sig_touch_mem(tc_id, sig):
     """Record a signature SEEN in an upstream response (so restarts don't matter)."""
     sig_put(tc_id, sig)
 
+# ---- OAuth credentials & access token cache ----
+
 _tok = {"access_token": None, "expires": 0}
 
 TOKEN_CANDIDATES = [
@@ -335,6 +348,8 @@ def get_access_token():
                     pass
         return tok["access_token"]
 
+# ---- SSE stream parser ----
+
 def _parse_sse_frame(frame_bytes):
     data_lines = []
     for line in frame_bytes.splitlines():
@@ -386,6 +401,8 @@ def parse_sse_stream(resp):
         obj = _parse_sse_frame(buf)
         if obj is not None:
             yield obj
+
+# ---- Keep-alive HTTP pool & CloudCode upstream transport ----
 
 _POOL = []
 _POOL_LOCK = threading.Lock()
@@ -750,15 +767,8 @@ def map_messages(messages, tools, tool_choice, model=""):
             _parts = _content_to_parts(content)
             if _parts:
                 contents.append({"role": "user", "parts": _parts})
-    # tools catalog
-    cc_tools = None
-    if tools:
-        decls = []
-        for t in tools:
-            fn = t.get("function", t)
-            decls.append({"name": fn.get("name"), "description": fn.get("description", ""),
-                          "parameters": fn.get("parameters", {"type": "object", "properties": {}})})
-        cc_tools = [{"functionDeclarations": decls}]
+    # tools catalog (delegated to agy_tool_schema; single declaration builder)
+    cc_tools = _clean_cc_tools(tools, _is_claude) if tools else None
     return contents, system_parts, cc_tools
 
 def _degrade_tool_parts(req):
@@ -780,124 +790,9 @@ def _degrade_tool_parts(req):
             content["parts"] = new_parts
     return req
 
-def _claude_safe_schema(node):
-    """Anthropic-on-Vertex accepts exactly ONE concrete type per schema node. A union
-    spec (JSON-Schema `anyOf`/`oneOf`, or a `type` list) is rejected with
-    upstream 400 'input_schema: JSON schema is invalid. It must match JSON Schema
-    draft 2020-12'. Gemini on the same lane accepts unions, Claude does not.
-    Promote the first branch and drop the union; keep description and everything else.
-    Applied to Claude models only, so what already works is untouched."""
-    if isinstance(node, list):
-        return [_claude_safe_schema(x) for x in node]
-    if not isinstance(node, dict):
-        return node
-    t = node.get("type")
-    if isinstance(t, list) and t:
-        node["type"] = t[0]
-    union = node.get("anyOf") or node.get("oneOf")
-    if union:
-        node.pop("anyOf", None); node.pop("oneOf", None)
-        if "type" not in node:
-            branch = next((b for b in union if isinstance(b, dict)), {})
-            for k, v in _claude_safe_schema(dict(branch)).items():
-                node.setdefault(k, v)
-    for k in ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas"):
-        if isinstance(node.get(k), dict):
-            node[k] = {pk: _claude_safe_schema(pv) for pk, pv in node[k].items()}
-    for k in ("items", "not", "contains", "propertyNames"):
-        if isinstance(node.get(k), (dict, list)):
-            node[k] = _claude_safe_schema(node[k])
-    return node
-
-# Gemini rejects JSON-Schema keywords such as $schema and propertyNames.
-# Reduce every tool schema to the OpenAPI subset Gemini accepts (non-Claude path).
-_SCHEMA_KEEP = {"type", "description", "properties", "required", "items", "enum", "format",
-                "nullable", "minItems", "maxItems", "minimum", "maximum", "title"}
-
-
-def _clean_schema(node):
-    """Reduce a JSON Schema to the OpenAPI subset Gemini function declarations accept."""
-    if isinstance(node, list):
-        return [_clean_schema(item) for item in node]
-    if not isinstance(node, dict):
-        return node
-    out = {}
-    if "const" in node and "enum" not in node and not isinstance(node["const"], (bool, type(None))):
-        out["enum"] = [str(node["const"])]
-    for key, value in node.items():
-        if key == "properties" and isinstance(value, dict):
-            out[key] = {name: _clean_schema(sub) for name, sub in value.items()}
-        elif key == "anyOf" and isinstance(value, list):
-            variants = [_clean_schema(v) for v in value if not (isinstance(v, dict) and v.get("type") == "null")]
-            if len(variants) == 1:
-                out.update(variants[0])
-                out.setdefault("nullable", True)
-            elif variants:
-                out["anyOf"] = variants
-        elif key == "type" and isinstance(value, list):
-            kinds = [k for k in value if k != "null"]
-            out["type"] = kinds[0] if kinds else "string"
-            if "null" in value:
-                out["nullable"] = True
-        elif key == "enum" and isinstance(value, list):
-            values = [v for v in value if not isinstance(v, (bool, type(None)))]
-            if values:
-                out["enum"] = [str(v) for v in values]
-        elif key in _SCHEMA_KEEP:
-            out[key] = _clean_schema(value) if key == "items" else value
-    required = out.get("required")
-    if isinstance(required, list) and isinstance(out.get("properties"), dict):
-        out["required"] = [r for r in required if r in out["properties"]]
-    return out
-
-
-_TOOL_SCHEMA_CACHE = OrderedDict()
-_TOOL_SCHEMA_CACHE_MAX = 32
-_TOOL_SCHEMA_LOCK = threading.Lock()
-
-
-def _clean_cc_tools(tools, is_claude):
-    if not tools:
-        return None
-    key = (
-        bool(is_claude),
-        hashlib.blake2b(
-            json.dumps(tools, sort_keys=True, separators=(",", ":")).encode(),
-            digest_size=16,
-        ).digest(),
-    )
-    with _TOOL_SCHEMA_LOCK:
-        cached = _TOOL_SCHEMA_CACHE.get(key)
-        if cached is not None:
-            _TOOL_SCHEMA_CACHE.move_to_end(key)
-            return copy.deepcopy(cached)
-    decls = []
-    for t in tools:
-        fn = t.get("function", t)
-        raw_params = fn.get("parameters", {"type": "object", "properties": {}})
-        if is_claude:
-            cleaned = _clean_schema(_claude_safe_schema(copy.deepcopy(raw_params or {})))
-        else:
-            cleaned = _clean_schema(raw_params or {"type": "object"})
-        decls.append({
-            "name": fn.get("name"),
-            "description": fn.get("description", ""),
-            "parameters": cleaned,
-        })
-    cc_tools = [{"functionDeclarations": decls}]
-    with _TOOL_SCHEMA_LOCK:
-        if key in _TOOL_SCHEMA_CACHE:
-            _TOOL_SCHEMA_CACHE.move_to_end(key)
-        _TOOL_SCHEMA_CACHE[key] = cc_tools
-        while len(_TOOL_SCHEMA_CACHE) > _TOOL_SCHEMA_CACHE_MAX:
-            _TOOL_SCHEMA_CACHE.popitem(last=False)
-    return copy.deepcopy(cc_tools)
-
 
 def build_request(model, messages, tools, tool_choice, stream, request_id, params=None):
-    is_claude = "claude" in (model or "").lower()
-    contents, system_parts, _ = map_messages(messages, None, tool_choice, model=model)
-    cc_tools = _clean_cc_tools(tools, is_claude) if tools else None
+    contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
     request = {"contents": contents}
     if system_parts:
         request["systemInstruction"] = {"role": "user", "parts": [{"text": "\n\n".join(system_parts)}]}
@@ -962,6 +857,17 @@ def extract_from_frame(frame):
                 fc["_thoughtSignature"] = sig or part.get("functionCall", {}).get("thoughtSignature") or ""
                 tools.append(fc)
     return texts, thoughts, tools, finish, umeta
+
+def _usage_int(usage_meta, key, default):
+    val = usage_meta.get(key)
+    return default if val is None or val == "" else int(val)
+
+def _finish_reason(finish, tool_calls):
+    if tool_calls:
+        return "tool_calls"
+    if finish == "MAX_TOKENS":
+        return "length"
+    return "stop"
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1135,23 +1041,24 @@ class Handler(BaseHTTPRequestHandler):
             final_content = "".join(full_text)
             _est_pt = sum(len(str(m.get("content") or "")) for m in (body.get("messages") or [])) // 4
             _est_ct = max(1, len(final_content) // 4)
-            _pt = int(usage_meta.get("promptTokenCount") or _est_pt)
-            _ct = int(usage_meta.get("candidatesTokenCount") or _est_ct)
-            _cached = int(usage_meta.get("cachedContentTokenCount") or 0)
-            _thoughts = int(usage_meta.get("thoughtsTokenCount") or 0)
+            _pt = _usage_int(usage_meta, "promptTokenCount", _est_pt)
+            _ct = _usage_int(usage_meta, "candidatesTokenCount", _est_ct)
+            _cached = _usage_int(usage_meta, "cachedContentTokenCount", 0)
+            _thoughts = _usage_int(usage_meta, "thoughtsTokenCount", 0)
             _usage_obj = {
                 "prompt_tokens": _pt,
                 "completion_tokens": _ct,
-                "total_tokens": int(usage_meta.get("totalTokenCount") or (_pt + _ct)),
+                "total_tokens": _usage_int(usage_meta, "totalTokenCount", _pt + _ct),
                 "prompt_tokens_details": {"cached_tokens": _cached},
                 "completion_tokens_details": {"reasoning_tokens": _thoughts},
             }
             if THINKING and thought_buf:
                 final_content = "<thought>\n" + "\n".join(thought_buf) + "\n</thought>\n" + final_content
 
+            finish_reason = _finish_reason(finish, tool_calls)
             if stream:
                 sse({"id": cmpl_id, "object": "chat.completion.chunk", "created": created, "model": model,
-                     "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tool_calls else "stop"}]})
+                     "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]})
                 if isinstance(body.get("stream_options"), dict) and body["stream_options"].get("include_usage"):
                     sse({"id": cmpl_id, "object": "chat.completion.chunk", "created": created, "model": model,
                          "choices": [], "usage": _usage_obj})
@@ -1165,7 +1072,7 @@ class Handler(BaseHTTPRequestHandler):
                                           "function": t["function"]} for t in tool_calls]
                 self._json(200, {"id": cmpl_id, "object": "chat.completion", "created": created, "model": model,
                                  "choices": [{"index": 0, "message": msg,
-                                              "finish_reason": "tool_calls" if tool_calls else "stop"}],
+                                              "finish_reason": finish_reason}],
                                  "usage": _usage_obj})
             secs = time.time() - t0
             print(f"completion model={model} stream={stream} seconds={secs:.1f} tools={len(tool_calls)} chars={len(final_content)} pt={_pt} cached={_cached} ct={_ct}", flush=True)
