@@ -1,12 +1,20 @@
 """Offline tests for agy_direct_bridge. No network, no real credentials."""
+from collections import OrderedDict
+import gzip
+import http.client
 import io
 import json
 import os
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest import mock
@@ -193,9 +201,11 @@ class SignatureStoreTests(unittest.TestCase):
         bridge.SIG_CACHE.clear()
 
     def tearDown(self):
+        bridge._sig_close()
         bridge.SIG_DB = self._saved[0]
         bridge.SIG_CACHE.clear()
         bridge.SIG_CACHE.update(self._saved[1])
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_round_trip_survives_cache_clear(self):
         bridge.sig_put("call_abc", "SIG-VALUE")
@@ -279,6 +289,287 @@ class HealthEndpointTests(unittest.TestCase):
         ids = [m["id"] for m in body["data"]]
         self.assertTrue(ids)
         self.assertIn("gemini-3.8-flash-high", ids)
+        self.assertIn("gemini-4-hydrogen-high", ids)
+        self.assertIn("gemini-4-neon-xhigh", ids)
+
+
+class Phase1AndRound2Tests(unittest.TestCase):
+    def setUp(self):
+        self._saved = (bridge.SIG_DB, bridge.TOKEN_CACHE, bridge.OAUTH_FILE, dict(bridge._tok), dict(bridge.SIG_CACHE))
+        self.tmp = tempfile.mkdtemp()
+        bridge.SIG_DB = os.path.join(self.tmp, "signatures.db")
+        bridge.TOKEN_CACHE = os.path.join(self.tmp, "token_cache.json")
+        bridge.OAUTH_FILE = os.path.join(self.tmp, "oauth_client.json")
+        bridge.SIG_CACHE.clear()
+        with bridge._POOL_LOCK:
+            while bridge._POOL:
+                item = bridge._POOL.pop()
+                bridge._pool_close(item[0] if isinstance(item, tuple) else item)
+        with bridge._TOOL_SCHEMA_LOCK:
+            bridge._TOOL_SCHEMA_CACHE.clear()
+
+    def tearDown(self):
+        bridge._sig_close()
+        with bridge._POOL_LOCK:
+            while bridge._POOL:
+                item = bridge._POOL.pop()
+                bridge._pool_close(item[0] if isinstance(item, tuple) else item)
+        bridge.SIG_DB, bridge.TOKEN_CACHE, bridge.OAUTH_FILE = self._saved[0], self._saved[1], self._saved[2]
+        bridge._tok.clear()
+        bridge._tok.update(self._saved[3])
+        bridge.SIG_CACHE.clear()
+        bridge.SIG_CACHE.update(self._saved[4])
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_gemini_tool_call_id_to_name_pairing_without_msg_name(self):
+        msgs = [
+            {"role": "user", "content": "check"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_pair_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "call_pair_2", "type": "function", "function": {"name": "write_file", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "call_pair_1", "content": '{"ok": true}'},
+            {"role": "tool", "tool_call_id": "call_pair_2", "content": "done"},
+        ]
+        contents, _, _ = bridge.map_messages(msgs, None, None, model="gemini-4-hydrogen-high")
+        self.assertEqual(len(contents), 3)
+        parts = contents[2]["parts"]
+        self.assertEqual([p["functionResponse"]["name"] for p in parts], ["read_file", "write_file"])
+
+    def test_xhigh_maps_to_high_thinking_level(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        for m in ("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-tiered-xhigh", "gemini-4-neon-xhigh"):
+            req = bridge.build_request(m, msgs, None, None, True, "rid-x")
+            self.assertEqual(req["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH", m)
+
+    def test_gzip_request_compression_and_compact_json(self):
+        captured = []
+
+        class MockResp:
+            def __init__(self, body=b'{"ok":true}'):
+                self.status = 200
+                self.reason = "OK"
+                self.headers = {}
+                self._buf = io.BytesIO(body)
+                self.will_close = False
+            def read(self, n=-1):
+                return self._buf.read(n)
+            def read1(self, n=65536):
+                return self._buf.read(n)
+            def isclosed(self):
+                return self._buf.tell() >= len(self._buf.getvalue())
+            def close(self):
+                pass
+
+        def fake_cloud_request(method, path, body_bytes, headers, timeout):
+            captured.append((path, body_bytes, dict(headers)))
+            return mock.MagicMock(), MockResp()
+
+        with mock.patch.object(bridge, "_cloud_request", side_effect=fake_cloud_request), \
+             mock.patch.object(bridge, "_pool_put"):
+            bridge._cloud_post("/small", {"k": 1, "arr": [1, 2]})
+            _, small_body, small_hdrs = captured[-1]
+            self.assertEqual(small_body, b'{"k":1,"arr":[1,2]}')
+            self.assertNotIn("Content-Encoding", small_hdrs)
+
+            big = {"blob": "a" * 2048}
+            bridge._cloud_post("/big", big)
+            _, big_body, big_hdrs = captured[-1]
+            self.assertEqual(big_hdrs.get("Content-Encoding"), "gzip")
+            self.assertNotIn("Accept-Encoding", big_hdrs)
+            self.assertEqual(json.loads(gzip.decompress(big_body)), big)
+
+            raw = b"y" * 1500
+            r = bridge._cloud_stream("/v1internal:streamGenerateContent?alt=sse", raw, headers={"Authorization": "Bearer t"})
+            r.close()
+            _, s_body, s_hdrs = captured[-1]
+            self.assertEqual(s_hdrs.get("Content-Encoding"), "gzip")
+            self.assertNotIn("Accept-Encoding", s_hdrs)
+            self.assertEqual(gzip.decompress(s_body), raw)
+
+    def test_pool_idle_ttl_and_stale_socket_retry(self):
+        for exc_cls in (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError,
+                        ssl.SSLEOFError, TimeoutError, http.client.CannotSendRequest, http.client.BadStatusLine):
+            self.assertIn(exc_cls, bridge._RETRYABLE_NET)
+
+        stale = mock.MagicMock()
+        stale.sock = mock.MagicMock()
+        fresh = mock.MagicMock()
+        fresh.sock = mock.MagicMock()
+        now = time.monotonic()
+        with bridge._POOL_LOCK:
+            bridge._POOL.append((stale, now - 60.0))
+            bridge._POOL.append((fresh, now - 5.0))
+        got, reused = bridge._pool_get(10)
+        self.assertIs(got, fresh)
+        self.assertTrue(reused)
+
+        with mock.patch.object(http.client, "HTTPSConnection", return_value=mock.MagicMock()) as m_https:
+            got2, reused2 = bridge._pool_get(10)
+            self.assertFalse(reused2)
+            m_https.assert_called_once()
+        stale.close.assert_called_once()
+
+        # Stale pooled socket raising ssl.SSLEOFError retries once on fresh socket
+        bad_pooled = mock.MagicMock()
+        bad_pooled.sock = mock.MagicMock()
+        bad_pooled.request.side_effect = ssl.SSLEOFError("eof")
+        good_fresh = mock.MagicMock()
+        good_fresh.sock = None
+        good_resp = mock.MagicMock()
+        good_fresh.getresponse.return_value = good_resp
+        with bridge._POOL_LOCK:
+            bridge._POOL.append((bad_pooled, time.monotonic()))
+        with mock.patch.object(http.client, "HTTPSConnection", return_value=good_fresh):
+            c, r = bridge._cloud_request("POST", "/p", b"{}", {}, 10)
+        self.assertIs(c, good_fresh)
+        self.assertIs(r, good_resp)
+        bad_pooled.close.assert_called_once()
+
+    def test_401_token_invalidation_and_retry(self):
+        with open(bridge.TOKEN_CACHE, "w") as f:
+            json.dump({"access_token": "stale", "expires": time.time() + 3600}, f)
+        bridge._tok.update({"access_token": "stale", "expires": time.time() + 3600})
+
+        seen = []
+        toks = iter(["stale", "refreshed"])
+
+        def fake_stream(path, body_bytes, headers=None, timeout=180):
+            seen.append(headers["Authorization"])
+            if len(seen) == 1:
+                raise urllib.error.HTTPError("https://example.invalid", 401, "Unauthorized", {}, io.BytesIO(b"expired"))
+            return "stream_ok"
+
+        with mock.patch.object(bridge, "get_access_token", side_effect=lambda: next(toks)) as m_tok, \
+             mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream):
+            out = bridge.call_upstream(b"{}")
+        self.assertEqual(out, "stream_ok")
+        self.assertEqual(seen, ["Bearer stale", "Bearer refreshed"])
+        self.assertEqual(m_tok.call_count, 2)
+        self.assertIsNone(bridge._tok["access_token"])
+        self.assertFalse(os.path.exists(bridge.TOKEN_CACHE))
+
+    def test_linear_map_messages_and_bounded_tool_schema_cache(self):
+        tools = [{"type": "function", "function": {
+            "name": "lookup", "description": "desc",
+            "parameters": {"$schema": "http://json-schema.org/draft-07/schema#",
+                           "type": ["string", "null"],
+                           "properties": {"q": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+                           "required": ["q", "extra"]}}}]
+        msgs = [{"role": "user", "content": "hi"}]
+        r1 = bridge.build_request("gemini-4-hydrogen-high", msgs, tools, None, True, "r1")
+        r2 = bridge.build_request("gemini-4-hydrogen-high", msgs, tools, None, True, "r2")
+        self.assertEqual(r1["request"]["tools"], r2["request"]["tools"])
+        r1["request"]["tools"][0]["functionDeclarations"][0]["parameters"]["type"] = "MUTATED"
+        r3 = bridge.build_request("gemini-4-hydrogen-high", msgs, tools, None, True, "r3")
+        self.assertNotEqual(r3["request"]["tools"][0]["functionDeclarations"][0]["parameters"]["type"], "MUTATED")
+
+        for i in range(40):
+            ti = [{"type": "function", "function": {"name": f"tool_{i}", "parameters": {"type": "object"}}}]
+            bridge.build_request("gemini-4-hydrogen-high", msgs, ti, None, True, f"r_{i}")
+        self.assertIsInstance(bridge._TOOL_SCHEMA_CACHE, OrderedDict)
+        self.assertEqual(len(bridge._TOOL_SCHEMA_CACHE), 32)
+
+        long_msgs = [{"role": "user", "content": "go"}]
+        for i in range(500):
+            long_msgs.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": f"id_{i}", "type": "function", "function": {"name": f"fn_{i % 8}", "arguments": "{}"}}]})
+            long_msgs.append({"role": "tool", "tool_call_id": f"id_{i}", "content": "{}"})
+        t0 = time.perf_counter()
+        contents, _, _ = bridge.map_messages(long_msgs, None, None, model="gemini-4-hydrogen-high")
+        self.assertLess(time.perf_counter() - t0, 0.25)
+        self.assertEqual(len(contents), 1001)
+
+    def test_batched_signature_persistence_wal_lru_and_prune(self):
+        self.assertIsInstance(bridge.SIG_CACHE, OrderedDict)
+        bridge.sig_put_batch([("b1", "sig1"), ("b2", "sig2"), ("b3", "")])
+        con = bridge._sig_db()
+        self.assertEqual(con.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+        self.assertEqual(con.execute("PRAGMA synchronous").fetchone()[0], 1)
+
+        bridge.SIG_CACHE.clear()
+        self.assertEqual(bridge.sig_get("b1"), "sig1")
+        self.assertEqual(bridge.sig_get("b2"), "sig2")
+        self.assertEqual(bridge.sig_get("b3"), "")
+
+        for i in range(4105):
+            bridge.sig_put(f"k_{i}", f"v_{i}")
+        self.assertEqual(len(bridge.SIG_CACHE), 4096)
+        self.assertNotIn("k_0", bridge.SIG_CACHE)
+        self.assertEqual(bridge.sig_get("k_0"), "v_0")
+
+        now = time.time()
+        with bridge._SIG_DB_LOCK:
+            con.execute("INSERT OR REPLACE INTO sigs (id, sig, ts) VALUES (?,?,?)", ("old", "s", now - 8 * 86400))
+            con.execute("INSERT OR REPLACE INTO sigs (id, sig, ts) VALUES (?,?,?)", ("new", "s", now - 86400))
+            con.commit()
+        bridge.sig_prune(max_age_days=7)
+        with bridge._SIG_DB_LOCK:
+            self.assertIsNone(con.execute("SELECT sig FROM sigs WHERE id='old'").fetchone())
+            self.assertIsNotNone(con.execute("SELECT sig FROM sigs WHERE id='new'").fetchone())
+
+    def test_quiet_disconnect_unique_rid_and_error_stats(self):
+        srv = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), bridge.Handler)
+        try:
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_buf):
+                try:
+                    raise BrokenPipeError("gone")
+                except BrokenPipeError:
+                    srv.handle_error(None, ("127.0.0.1", 1))
+                try:
+                    raise ConnectionResetError("reset")
+                except ConnectionResetError:
+                    srv.handle_error(None, ("127.0.0.1", 1))
+            self.assertEqual(err_buf.getvalue(), "")
+
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            rids = []
+            rids_lock = threading.Lock()
+
+            def fake_upstream(payload, timeout=180):
+                obj = json.loads(payload)
+                with rids_lock:
+                    rids.append(obj["requestId"])
+                    n = len(rids)
+                if n == 5:
+                    raise urllib.error.HTTPError("https://example.invalid", 500, "Err", {}, io.BytesIO(b"fail"))
+                return io.BytesIO(b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}\n\n')
+
+            with bridge._STATS_LOCK:
+                err_start = bridge._STATS["errors"]
+
+            def post_one():
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                raw = json.dumps({"model": "gemini-4-hydrogen-high", "stream": False,
+                                  "messages": [{"role": "user", "content": "hi"}]}).encode()
+                conn.request("POST", "/v1/chat/completions", body=raw,
+                             headers={"Content-Type": "application/json", "Content-Length": str(len(raw))})
+                r = conn.getresponse()
+                _ = r.read()
+                conn.close()
+
+            with mock.patch.object(bridge, "call_upstream", side_effect=fake_upstream), \
+                 mock.patch.object(bridge, "get_access_token", return_value="tok"):
+                workers = [threading.Thread(target=post_one) for _ in range(4)]
+                for w in workers:
+                    w.start()
+                for w in workers:
+                    w.join(timeout=5)
+                post_one()  # 5th triggers 500
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/health")
+                health = json.loads(conn.getresponse().read())
+                conn.close()
+
+            self.assertEqual(len(rids), 5)
+            self.assertEqual(len(set(rids)), 5)
+            self.assertEqual(health["errors"], err_start + 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
