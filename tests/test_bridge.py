@@ -793,6 +793,91 @@ class ChatCompletionBehaviorTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["choices"][0]["finish_reason"], "tool_calls")
 
+    def test_blank_and_absent_usage_fallback(self):
+        sse_blank = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hello world"}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":"","candidatesTokenCount":null,'
+            b'"cachedContentTokenCount":"","thoughtsTokenCount":null,"totalTokenCount":""}}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {"model": "gemini-4-neon-high", "stream": False, "messages": [{"role": "user", "content": "a" * 40}]},
+            sse_blank,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            json.loads(raw)["usage"],
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            },
+        )
+
+        sse_absent = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hello world"}]},'
+            b'"finishReason":"STOP"}]}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {
+                "model": "gemini-4-neon-high",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "messages": [{"role": "user", "content": "a" * 40}],
+            },
+            sse_absent,
+        )
+        self.assertEqual(status, 200)
+        chunks, done = self._parse_sse_chunks(raw)
+        self.assertTrue(done)
+        usage_chunks = [c for c in chunks if "usage" in c]
+        self.assertEqual(len(usage_chunks), 1)
+        self.assertEqual(
+            usage_chunks[0]["usage"],
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            },
+        )
+
+    def test_tool_call_takes_precedence_over_max_tokens(self):
+        sse_tool_max = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"ping","args":{}}}]},'
+            b'"finishReason":"MAX_TOKENS"}]}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {"model": "gemini-4-neon-high", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+            sse_tool_max,
+        )
+        self.assertEqual(status, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(len(body["choices"][0]["message"]["tool_calls"]), 1)
+
+        status, raw = self._post_chat(
+            {"model": "gemini-4-neon-high", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            sse_tool_max,
+        )
+        self.assertEqual(status, 200)
+        chunks, done = self._parse_sse_chunks(raw)
+        self.assertTrue(done)
+        finish_reasons = [
+            c["choices"][0]["finish_reason"]
+            for c in chunks
+            if c.get("choices") and c["choices"][0]["finish_reason"] is not None
+        ]
+        self.assertEqual(finish_reasons, ["tool_calls"])
+        tool_deltas = [
+            c["choices"][0]["delta"]["tool_calls"]
+            for c in chunks
+            if c.get("choices") and "tool_calls" in c["choices"][0].get("delta", {})
+        ]
+        self.assertEqual(len(tool_deltas), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
