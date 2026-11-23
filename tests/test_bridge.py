@@ -1,4 +1,5 @@
 """Offline tests for agy_bridge. No network, no real credentials."""
+import copy
 from collections import OrderedDict
 import gzip
 import http.client
@@ -23,6 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import agy_bridge as bridge  # noqa: E402
+import agy_tool_schema as tool_schema  # noqa: E402
 
 
 class ConfigPathTests(unittest.TestCase):
@@ -306,8 +308,6 @@ class Phase1AndRound2Tests(unittest.TestCase):
             while bridge._POOL:
                 item = bridge._POOL.pop()
                 bridge._pool_close(item[0] if isinstance(item, tuple) else item)
-        with bridge._TOOL_SCHEMA_LOCK:
-            bridge._TOOL_SCHEMA_CACHE.clear()
 
     def tearDown(self):
         bridge._sig_close()
@@ -450,26 +450,107 @@ class Phase1AndRound2Tests(unittest.TestCase):
         self.assertIsNone(bridge._tok["access_token"])
         self.assertFalse(os.path.exists(bridge.TOKEN_CACHE))
 
-    def test_linear_map_messages_and_bounded_tool_schema_cache(self):
-        tools = [{"type": "function", "function": {
-            "name": "lookup", "description": "desc",
-            "parameters": {"$schema": "http://json-schema.org/draft-07/schema#",
-                           "type": ["string", "null"],
-                           "properties": {"q": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
-                           "required": ["q", "extra"]}}}]
+    def test_linear_map_messages_and_stateless_tool_schema_conversion(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "desc",
+                    "parameters": {
+                        "$schema": "http://json-schema.org/draft-07/schema#",
+                        "additionalProperties": False,
+                        "type": ["string", "null"],
+                        "properties": {
+                            "q": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "tags": {"type": "array", "items": {"type": "string", "$comment": "drop"}},
+                        },
+                        "required": ["q", "extra"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "union_tool",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "choice": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "string"}]},
+                            "flag": {"type": ["boolean", "null"]},
+                            "kind": {"const": "fast"},
+                            "bad_enum": {"enum": [None, True, "a", 2]},
+                        },
+                        "required": ["choice", "missing"],
+                    },
+                },
+            },
+            {
+                "name": "flat_empty_params",
+                "parameters": None,
+            },
+            {
+                "type": "function",
+                "function": {"name": "default_params"},
+            },
+        ]
+        tools_snapshot = copy.deepcopy(tools)
         msgs = [{"role": "user", "content": "hi"}]
+
+        # Gemini family: deterministic output, order preserved, mutation isolated, input untouched.
         r1 = bridge.build_request("gemini-4-hydrogen-high", msgs, tools, None, True, "r1")
         r2 = bridge.build_request("gemini-4-hydrogen-high", msgs, tools, None, True, "r2")
         self.assertEqual(r1["request"]["tools"], r2["request"]["tools"])
-        r1["request"]["tools"][0]["functionDeclarations"][0]["parameters"]["type"] = "MUTATED"
-        r3 = bridge.build_request("gemini-4-hydrogen-high", msgs, tools, None, True, "r3")
-        self.assertNotEqual(r3["request"]["tools"][0]["functionDeclarations"][0]["parameters"]["type"], "MUTATED")
+        self.assertEqual(tools, tools_snapshot)
 
-        for i in range(40):
-            ti = [{"type": "function", "function": {"name": f"tool_{i}", "parameters": {"type": "object"}}}]
-            bridge.build_request("gemini-4-hydrogen-high", msgs, ti, None, True, f"r_{i}")
-        self.assertIsInstance(bridge._TOOL_SCHEMA_CACHE, OrderedDict)
-        self.assertEqual(len(bridge._TOOL_SCHEMA_CACHE), 32)
+        decls = r1["request"]["tools"][0]["functionDeclarations"]
+        self.assertEqual([d["name"] for d in decls], ["lookup", "union_tool", "flat_empty_params", "default_params"])
+        self.assertEqual(decls[0]["parameters"]["type"], "string")
+        self.assertTrue(decls[0]["parameters"]["nullable"])
+        self.assertNotIn("$schema", decls[0]["parameters"])
+        self.assertEqual(decls[0]["parameters"]["required"], ["q"])
+        self.assertEqual(decls[0]["parameters"]["properties"]["q"], {"type": "string", "nullable": True})
+        self.assertEqual(decls[1]["parameters"]["properties"]["kind"], {"enum": ["fast"]})
+        self.assertEqual(decls[1]["parameters"]["properties"]["bad_enum"], {"enum": ["a", "2"]})
+        self.assertEqual(decls[2]["parameters"], {"type": "object"})
+        self.assertEqual(decls[3]["parameters"], {"type": "object", "properties": {}})
+
+        # Mutate returned structures (top-level and nested lists/dicts); subsequent calls must stay clean.
+        decls[0]["parameters"]["type"] = "MUTATED"
+        decls[0]["parameters"]["required"].append("MUTATED")
+        decls[0]["parameters"]["properties"]["q"]["type"] = "MUTATED"
+        r3 = bridge.build_request("gemini-4-hydrogen-high", msgs, tools, None, True, "r3")
+        self.assertEqual(r3["request"]["tools"], r2["request"]["tools"])
+        self.assertEqual(tools, tools_snapshot)
+
+        # Claude family: unions promoted to first concrete branch, None/{} params -> {}, input untouched.
+        c1 = bridge.build_request("claude-sonnet-5-5-high", msgs, tools, None, True, "c1")
+        c2 = bridge.build_request("claude-sonnet-5-5-high", msgs, tools, None, True, "c2")
+        self.assertEqual(c1["request"]["tools"], c2["request"]["tools"])
+        self.assertEqual(tools, tools_snapshot)
+        cdecls = c1["request"]["tools"][0]["functionDeclarations"]
+        self.assertEqual(cdecls[0]["parameters"]["type"], "string")
+        self.assertNotIn("nullable", cdecls[0]["parameters"])
+        self.assertEqual(cdecls[1]["parameters"]["properties"]["choice"], {"type": "integer", "minimum": 1})
+        self.assertEqual(cdecls[1]["parameters"]["properties"]["flag"], {"type": "boolean"})
+        self.assertEqual(cdecls[2]["parameters"], {})
+        self.assertEqual(cdecls[3]["parameters"], {"type": "object", "properties": {}})
+
+        # Empty/None tools and required list without properties (mutation isolation).
+        self.assertIsNone(bridge._clean_cc_tools(None, False))
+        self.assertIsNone(bridge._clean_cc_tools([], True))
+        self.assertNotIn("tools", bridge.build_request("gemini-4-hydrogen-high", msgs, [], None, False, "r_empty")["request"])
+        req_only = [{"type": "function", "function": {"name": "req_only", "parameters": {"type": "object", "required": ["a"]}}}]
+        out_req = bridge._clean_cc_tools(req_only, False)
+        assert out_req is not None
+        out_req[0]["functionDeclarations"][0]["parameters"]["required"].append("b")
+        self.assertEqual(req_only[0]["function"]["parameters"]["required"], ["a"])
+
+        # Re-exported internal helpers match pure module directly.
+        self.assertIs(bridge._clean_schema, tool_schema.clean_schema)
+        self.assertIs(bridge._claude_safe_schema, tool_schema.claude_safe_schema)
+        self.assertIs(bridge._clean_cc_tools, tool_schema.clean_cc_tools)
+        self.assertFalse(hasattr(bridge, "_TOOL_SCHEMA_CACHE"))
 
         long_msgs = [{"role": "user", "content": "go"}]
         for i in range(500):
@@ -571,6 +652,146 @@ class Phase1AndRound2Tests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class ChatCompletionBehaviorTests(unittest.TestCase):
+    """Real HTTP round-trip tests for finish_reason and usage reporting."""
+
+    def setUp(self):
+        self.server = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), bridge.Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _post_chat(self, payload, upstream_sse):
+        raw = json.dumps(payload).encode()
+        with mock.patch.object(bridge, "call_upstream", return_value=io.BytesIO(upstream_sse)):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=raw,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                return resp.status, body
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _parse_sse_chunks(raw_bytes):
+        chunks = []
+        done = False
+        for frame in raw_bytes.decode("utf-8").split("\n\n"):
+            frame = frame.strip()
+            if not frame.startswith("data:"):
+                continue
+            data = frame[5:].strip()
+            if data == "[DONE]":
+                done = True
+            else:
+                chunks.append(json.loads(data))
+        return chunks, done
+
+    def test_nonstream_max_tokens_maps_to_length(self):
+        sse = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"partial"}]},'
+            b'"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4}}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {"model": "gemini-4-neon-high", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+            sse,
+        )
+        self.assertEqual(status, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["choices"][0]["message"]["content"], "partial")
+        self.assertEqual(body["choices"][0]["finish_reason"], "length")
+
+    def test_stream_max_tokens_maps_to_length(self):
+        sse = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"partial"}]},'
+            b'"finishReason":"MAX_TOKENS"}]}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {"model": "gemini-4-neon-high", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+            sse,
+        )
+        self.assertEqual(status, 200)
+        chunks, done = self._parse_sse_chunks(raw)
+        self.assertTrue(done)
+        finish_reasons = [c["choices"][0]["finish_reason"] for c in chunks if c.get("choices") and c["choices"][0]["finish_reason"] is not None]
+        self.assertEqual(finish_reasons, ["length"])
+
+    def test_nonstream_zero_usage_counts_preserved(self):
+        sse = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok answer here"}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":0,"totalTokenCount":0}}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {"model": "gemini-4-neon-high", "stream": False, "messages": [{"role": "user", "content": "x" * 100}]},
+            sse,
+        )
+        self.assertEqual(status, 200)
+        usage = json.loads(raw)["usage"]
+        self.assertEqual(usage["prompt_tokens"], 0)
+        self.assertEqual(usage["completion_tokens"], 0)
+        self.assertEqual(usage["total_tokens"], 0)
+
+    def test_stream_zero_prompt_tokens_preserved_when_usage_requested(self):
+        sse = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":0,"candidatesTokenCount":3,"totalTokenCount":3}}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {
+                "model": "gemini-4-neon-high",
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "messages": [{"role": "user", "content": "x" * 100}],
+            },
+            sse,
+        )
+        self.assertEqual(status, 200)
+        chunks, done = self._parse_sse_chunks(raw)
+        self.assertTrue(done)
+        usage_chunks = [c for c in chunks if "usage" in c]
+        self.assertEqual(len(usage_chunks), 1)
+        usage = usage_chunks[0]["usage"]
+        self.assertEqual(usage["prompt_tokens"], 0)
+        self.assertEqual(usage["completion_tokens"], 3)
+        self.assertEqual(usage["total_tokens"], 3)
+
+    def test_nonstream_stop_fallback_usage_and_tool_calls_finish_reason(self):
+        sse_stop = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hello world"}]},'
+            b'"finishReason":"STOP"}]}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {"model": "gemini-4-neon-high", "stream": False, "messages": [{"role": "user", "content": "a" * 40}]},
+            sse_stop,
+        )
+        self.assertEqual(status, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(body["usage"]["prompt_tokens"], 10)
+        self.assertEqual(body["usage"]["completion_tokens"], 2)
+
+        sse_tool = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"ping","args":{}}}]},'
+            b'"finishReason":"STOP"}]}}\n\n'
+        )
+        status, raw = self._post_chat(
+            {"model": "gemini-4-neon-high", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+            sse_tool,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["choices"][0]["finish_reason"], "tool_calls")
 
 
 if __name__ == "__main__":

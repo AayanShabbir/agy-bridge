@@ -95,7 +95,8 @@ python3 -m unittest discover -s tests -v
 ## Layout
 
 ```
-agy_bridge.py          the bridge (single file, stdlib only)
+agy_bridge.py          HTTP bridge entrypoint, OAuth, SSE, pooling, request/response mapping (stdlib only)
+agy_tool_schema.py     pure OpenAI tool-schema to CloudCode functionDeclarations conversion (stdlib only)
 tests/test_bridge.py   offline unit and HTTP tests
 config.example.json    shape of oauth_client.json, with placeholder values
 .env.example           documented environment variables
