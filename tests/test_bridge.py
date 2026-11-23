@@ -1,4 +1,4 @@
-"""Offline tests for agy_direct_bridge. No network, no real credentials."""
+"""Offline tests for agy_bridge. No network, no real credentials."""
 from collections import OrderedDict
 import gzip
 import http.client
@@ -22,26 +22,26 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-import agy_direct_bridge as bridge  # noqa: E402
+import agy_bridge as bridge  # noqa: E402
 
 
 class ConfigPathTests(unittest.TestCase):
     def test_env_var_sets_config_dir(self):
-        self.assertEqual(bridge._config_dir({"AGY_DIRECT_HOME": "/tmp/agy-x"}), "/tmp/agy-x")
+        self.assertEqual(bridge._config_dir({"AGY_BRIDGE_HOME": "/tmp/agy-x"}), "/tmp/agy-x")
 
     def test_default_config_dir_is_under_dot_config(self):
-        expected = os.path.join(os.path.expanduser("~"), ".config", "agy-direct")
+        expected = os.path.join(os.path.expanduser("~"), ".config", "agy-bridge")
         self.assertEqual(bridge._config_dir({}), expected)
 
     def test_empty_env_value_falls_back_to_default(self):
-        expected = os.path.join(os.path.expanduser("~"), ".config", "agy-direct")
-        self.assertEqual(bridge._config_dir({"AGY_DIRECT_HOME": ""}), expected)
+        expected = os.path.join(os.path.expanduser("~"), ".config", "agy-bridge")
+        self.assertEqual(bridge._config_dir({"AGY_BRIDGE_HOME": ""}), expected)
 
     def test_state_files_follow_config_dir_on_fresh_import(self):
         # Import in a clean interpreter so module-level paths reflect the env var.
         with tempfile.TemporaryDirectory() as tmp:
-            env = dict(os.environ, AGY_DIRECT_HOME=tmp)
-            code = ("import agy_direct_bridge as b; "
+            env = dict(os.environ, AGY_BRIDGE_HOME=tmp)
+            code = ("import agy_bridge as b; "
                     "print(b.CONFIG_DIR); print(b.OAUTH_FILE); print(b.TOKEN_CACHE); print(b.SIG_DB)")
             out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
                                  capture_output=True, text=True, timeout=60)
@@ -55,8 +55,8 @@ class ConfigPathTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(tmp, "signatures.db")))
 
     def test_token_file_env_override(self):
-        env = dict(os.environ, AGY_DIRECT_TOKEN_FILE="/tmp/agy-token-x")
-        code = "import agy_direct_bridge as b; print(b.TOKEN_FILE); print(b.TOKEN_CANDIDATES[0])"
+        env = dict(os.environ, AGY_BRIDGE_TOKEN_FILE="/tmp/agy-token-x")
+        code = "import agy_bridge as b; print(b.TOKEN_FILE); print(b.TOKEN_CANDIDATES[0])"
         out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -281,13 +281,14 @@ class HealthEndpointTests(unittest.TestCase):
             body = json.load(r)
         self.assertEqual(r.status, 200)
         self.assertEqual(body["status"], "degraded")
-        self.assertEqual(body["lane"], "agy-direct")
+        self.assertEqual(body["lane"], "agy-bridge")
 
     def test_models_endpoint_lists_models(self):
         with urllib.request.urlopen(self.base + "/v1/models", timeout=10) as r:
             body = json.load(r)
         ids = [m["id"] for m in body["data"]]
         self.assertTrue(ids)
+        self.assertTrue(all(m.get("owned_by") == "agy-bridge" for m in body["data"]))
         self.assertIn("gemini-3.8-flash-high", ids)
         self.assertIn("gemini-4-hydrogen-high", ids)
         self.assertIn("gemini-4-neon-xhigh", ids)

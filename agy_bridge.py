@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agy-direct-bridge.py — Standalone OpenAI-compatible bridge to Google's CloudCode
+"""agy_bridge.py — Standalone OpenAI-compatible bridge to Google's CloudCode
 backend (Code Assist API), bypassing the Antigravity app entirely.
 
 Request protocol (as observed against the CloudCode endpoint):
@@ -14,12 +14,12 @@ Request protocol (as observed against the CloudCode endpoint):
          "model":"gemini-3.8-flash-high","userAgent":"antigravity","requestType":"agent"}
 
 Auth: refresh token read from ~/.gemini/jetski-standalone-oauth-token (override with
-AGY_DIRECT_TOKEN_FILE), refreshed against oauth2.googleapis.com using the OAuth client
-JSON at $AGY_DIRECT_HOME/oauth_client.json (chmod 600; you supply it, see README.md).
+AGY_BRIDGE_TOKEN_FILE), refreshed against oauth2.googleapis.com using the OAuth client
+JSON at $AGY_BRIDGE_HOME/oauth_client.json (chmod 600; you supply it, see README.md).
 
 Serves: GET /health, GET /v1/models, POST /v1/chat/completions (stream + non-stream)
 OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thought>
-prefix only when asked (AGY_DIRECT_THOUGHTS=1), otherwise skipped.
+prefix only when asked (AGY_BRIDGE_THOUGHTS=1), otherwise skipped.
 """
 from collections import OrderedDict
 import atexit, copy, gzip, hashlib, http.client, io, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
@@ -27,16 +27,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # Config dir holds oauth_client.json, token_cache.json, signatures.db, logs and dumps.
 def _config_dir(env=None):
-    """Resolve the bridge state dir from AGY_DIRECT_HOME (default ~/.config/agy-direct)."""
+    """Resolve the bridge state dir from AGY_BRIDGE_HOME (default ~/.config/agy-bridge)."""
     env = os.environ if env is None else env
-    return os.path.expanduser(env.get("AGY_DIRECT_HOME") or os.path.join("~", ".config", "agy-direct"))
+    return os.path.expanduser(env.get("AGY_BRIDGE_HOME") or os.path.join("~", ".config", "agy-bridge"))
 
 HOME = os.path.expanduser("~")
-PORT = int(os.environ.get("AGY_DIRECT_PORT", "8794"))
+PORT = int(os.environ.get("AGY_BRIDGE_PORT", "8794"))
 CONFIG_DIR = _config_dir()
 OAUTH_FILE = os.path.join(CONFIG_DIR, "oauth_client.json")
 TOKEN_CACHE = os.path.join(CONFIG_DIR, "token_cache.json")
-TOKEN_FILE = os.environ.get("AGY_DIRECT_TOKEN_FILE") or os.path.join(HOME, ".gemini", "jetski-standalone-oauth-token")
+TOKEN_FILE = os.environ.get("AGY_BRIDGE_TOKEN_FILE") or os.path.join(HOME, ".gemini", "jetski-standalone-oauth-token")
 HOST = "daily-cloudcode-pa.googleapis.com"
 URL = f"https://{HOST}/v1internal:streamGenerateContent?alt=sse"
 PROJECT = "aicode-consumers"
@@ -101,14 +101,14 @@ MODEL_ALIASES = {
     "claude-sonnet-5-5": "claude-sonnet-5-5-medium",
 }
 
-# Request-body capture for diagnosis: `touch $AGY_DIRECT_HOME/DUMPS_ON` writes every
+# Request-body capture for diagnosis: `touch $AGY_BRIDGE_HOME/DUMPS_ON` writes every
 # outgoing upstream payload to dumps/ (checked live per request, so no restart to toggle).
 DUMP_DIR = os.path.join(CONFIG_DIR, "dumps")
 DUMP_SENTINEL = os.path.join(CONFIG_DIR, "DUMPS_ON")
 
 # Thinking models REQUIRE a thinkingBudget upstream or the request is rejected/wedges.
 THINKING_BUDGET = {"gemini-3.1-pro-low": 300}
-THINKING = os.environ.get("AGY_DIRECT_THOUGHTS", "0") == "1"
+THINKING = os.environ.get("AGY_BRIDGE_THOUGHTS", "0") == "1"
 
 def logerr(msg):
     try:
@@ -618,7 +618,7 @@ def _image_url_to_part(url):
             return None
     if url.startswith("http://") or url.startswith("https://"):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "agy-direct-bridge/1.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "agy-bridge/1.0"})
             with urllib.request.urlopen(req, timeout=_IMAGE_FETCH_TIMEOUT) as resp:
                 raw = resp.read(_IMAGE_FETCH_MAX + 1)
                 if len(raw) > _IMAGE_FETCH_MAX or not raw:
@@ -988,12 +988,12 @@ class Handler(BaseHTTPRequestHandler):
                 errs = _STATS["errors"]
             with _MODELS_LOCK:
                 models = list(MODELS)
-            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-direct", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT})
+            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT})
         elif self.path == "/v1/models":
             with _MODELS_LOCK:
                 models = list(MODELS)
             self._json(200, {"object": "list", "data": [
-                {"id": m, "object": "model", "owned_by": "agy-direct"} for m in models]})
+                {"id": m, "object": "model", "owned_by": "agy-bridge"} for m in models]})
         else:
             self._json(404, {"error": {"message": "not found"}})
     def do_POST(self):
@@ -1196,7 +1196,7 @@ class ThreadingHTTPServerAll(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     os.makedirs(os.path.dirname(TOKEN_CACHE), exist_ok=True)
-    print(f"agy-direct bridge on :{PORT} thoughts={THINKING}", flush=True)
+    print(f"agy-bridge on :{PORT} thoughts={THINKING}", flush=True)
     srv = ThreadingHTTPServerAll(("127.0.0.1", PORT), Handler)
     threading.Thread(target=refresh_models, daemon=True).start()
     threading.Thread(target=_models_loop, daemon=True).start()
