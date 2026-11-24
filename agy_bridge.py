@@ -118,6 +118,7 @@ DUMP_SENTINEL = os.path.join(CONFIG_DIR, "DUMPS_ON")
 # Thinking models REQUIRE a thinkingBudget upstream or the request is rejected/wedges.
 THINKING_BUDGET = {"gemini-3.1-pro-low": 300}
 THINKING = os.environ.get("AGY_BRIDGE_THOUGHTS", "0") == "1"
+SSE_KEEPALIVE_INTERVAL = 10.0
 
 def logerr(msg):
     try:
@@ -710,7 +711,7 @@ def map_messages(messages, tools, tool_choice, model=""):
     for msg in messages:
         role = msg.get("role")
         content = msg.get("content")
-        if role == "system":
+        if role in ("system", "developer"):
             if content:
                 if isinstance(content, str):
                     system_parts.append(content)
@@ -743,7 +744,10 @@ def map_messages(messages, tools, tool_choice, model=""):
                     fc_part["thoughtSignature"] = sig
                 parts.append(fc_part)
             if parts:
-                contents.append({"role": "model", "parts": parts})
+                if contents and contents[-1].get("role") == "model":
+                    contents[-1]["parts"].extend(parts)
+                else:
+                    contents.append({"role": "model", "parts": parts})
         elif role == "tool":
             try:
                 result = json.loads(content) if content and content.strip().startswith("{") else {"result": content}
@@ -768,7 +772,7 @@ def map_messages(messages, tools, tool_choice, model=""):
             if _parts:
                 contents.append({"role": "user", "parts": _parts})
     # tools catalog (delegated to agy_tool_schema; single declaration builder)
-    cc_tools = _clean_cc_tools(tools, _is_claude) if tools else None
+    cc_tools = None if tool_choice == "none" else (_clean_cc_tools(tools, _is_claude) if tools else None)
     return contents, system_parts, cc_tools
 
 def _degrade_tool_parts(req):
@@ -931,6 +935,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as ex:
                 logerr(f"dump failed: {ex}")
         t0 = time.time()
+        t0_mono = time.monotonic()
         try:
             resp = call_upstream(payload)
         except urllib.error.HTTPError as e:
@@ -986,6 +991,8 @@ class Handler(BaseHTTPRequestHandler):
         cmpl_id = f"chatcmpl-{rid}"
         created = int(time.time())
         try:
+            last_emit = time.monotonic()
+            ttft = None
             if stream:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -1000,16 +1007,24 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
 
                 def sse(obj):
+                    nonlocal last_emit
                     send_chunk(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+                    last_emit = time.monotonic()
 
                 sse({"id": cmpl_id, "object": "chat.completion.chunk", "created": created,
                      "model": model, "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}]})
             else:
+                def send_chunk(raw_bytes: bytes):
+                    pass
+
                 def sse(obj):
                     pass
 
             full_text, thought_buf, tool_calls, finish, usage_meta = [], [], [], None, {}
             for frame in parse_sse_stream(resp):
+                if stream and time.monotonic() - last_emit >= SSE_KEEPALIVE_INTERVAL:
+                    send_chunk(b": keep-alive\n\n")
+                    last_emit = time.monotonic()
                 texts, thoughts, fcs, fr, umeta = extract_from_frame(frame)
                 if umeta:
                     usage_meta.update(umeta)
@@ -1020,6 +1035,8 @@ class Handler(BaseHTTPRequestHandler):
                 if texts and stream:
                     delta = "".join(texts)
                     full_text.append(delta)
+                    if ttft is None:
+                        ttft = time.monotonic() - t0_mono
                     sse({"id": cmpl_id, "object": "chat.completion.chunk", "created": created, "model": model,
                          "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]})
                 elif texts:
@@ -1033,6 +1050,8 @@ class Handler(BaseHTTPRequestHandler):
                         pending_sigs.append((tc["id"], tc["thoughtSignature"]))
                     tool_calls.append(tc)
                     if stream:
+                        if ttft is None:
+                            ttft = time.monotonic() - t0_mono
                         sse({"id": cmpl_id, "object": "chat.completion.chunk", "created": created, "model": model,
                              "choices": [{"index": 0, "delta": {"tool_calls": [{"index": len(tool_calls)-1, **tc}]}, "finish_reason": None}]})
                 if pending_sigs:
@@ -1075,9 +1094,11 @@ class Handler(BaseHTTPRequestHandler):
                                               "finish_reason": finish_reason}],
                                  "usage": _usage_obj})
             secs = time.time() - t0
-            print(f"completion model={model} stream={stream} seconds={secs:.1f} tools={len(tool_calls)} chars={len(final_content)} pt={_pt} cached={_cached} ct={_ct}", flush=True)
+            ttft_s = f"{ttft:.1f}s" if ttft is not None else "-"
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} completion model={model} stream={stream} seconds={secs:.1f} ttft={ttft_s} tools={len(tool_calls)} chars={len(final_content)} pt={_pt} cached={_cached} ct={_ct} thoughts={_thoughts}", flush=True)
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            secs = time.time() - t0
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} client_disconnect model={model} stream={stream} seconds={secs:.1f}", flush=True)
         except Exception as e:
             with _STATS_LOCK:
                 _STATS['errors'] += 1

@@ -879,5 +879,276 @@ class ChatCompletionBehaviorTests(unittest.TestCase):
         self.assertEqual(len(tool_deltas), 1)
 
 
+class Phase2ReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.server = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), bridge.Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_developer_role_maps_to_system_instruction(self):
+        msgs = [
+            {"role": "system", "content": "Sys rule."},
+            {"role": "developer", "content": "Dev rule."},
+            {"role": "developer", "content": [{"type": "text", "text": "Dev part 2."}]},
+            {"role": "user", "content": "hello"},
+        ]
+        req = bridge.build_request("gemini-4-neon-high", msgs, None, None, False, "req-dev")["request"]
+        self.assertEqual(
+            req["systemInstruction"],
+            {"role": "user", "parts": [{"text": "Sys rule.\n\nDev rule.\n\nDev part 2."}]},
+        )
+        self.assertEqual(req["contents"], [{"role": "user", "parts": [{"text": "hello"}]}])
+
+    def test_consecutive_assistant_messages_coalesce_while_user_turns_stay_separate(self):
+        msgs = [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+            {"role": "assistant", "content": "Let me look that up."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_merge_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": '{"q":"x"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_merge_1", "content": '{"ok": true}'},
+        ]
+        contents, _, _ = bridge.map_messages(msgs, None, None, model="gemini-4-neon-high")
+        self.assertEqual([c["role"] for c in contents], ["user", "user", "model", "user"])
+        self.assertEqual(
+            contents[2]["parts"],
+            [
+                {"text": "Let me look that up."},
+                {"functionCall": {"name": "lookup", "args": {"q": "x"}}},
+            ],
+        )
+
+    def test_tool_choice_none_omits_tools_from_request(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        req_none = bridge.build_request(
+            "gemini-4-neon-high", msgs, RequestMappingTests.TOOLS, "none", False, "req-none"
+        )["request"]
+        self.assertNotIn("tools", req_none)
+
+        req_auto = bridge.build_request(
+            "gemini-4-neon-high", msgs, RequestMappingTests.TOOLS, "auto", False, "req-auto"
+        )["request"]
+        self.assertIn("tools", req_auto)
+
+    def test_sse_keepalive_emitted_during_hidden_thinking_without_corrupting_chunks(self):
+        class SlowThoughtStream:
+            def __init__(self):
+                self._steps = [
+                    b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hmm1","thought":true}]}}]}}\n\n',
+                    b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hmm2","thought":true}]}}]}}\n\n',
+                    (
+                        b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"final answer"}]},'
+                        b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"thoughtsTokenCount":19}}}\n\n'
+                    ),
+                    b"",
+                ]
+                self._idx = 0
+
+            def read1(self, n=65536):
+                if self._idx >= len(self._steps):
+                    return b""
+                if self._idx in (1, 2):
+                    time.sleep(0.03)
+                chunk = self._steps[self._idx]
+                self._idx += 1
+                return chunk
+
+            def close(self):
+                pass
+
+        raw_payload = json.dumps({
+            "model": "gemini-4-neon-high",
+            "stream": True,
+            "messages": [{"role": "user", "content": "think"}],
+        }).encode()
+
+        with mock.patch.object(bridge, "THINKING", False), \
+             mock.patch.object(bridge, "SSE_KEEPALIVE_INTERVAL", 0.02), \
+             mock.patch.object(bridge, "call_upstream", return_value=SlowThoughtStream()):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=raw_payload,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(raw_payload))},
+                )
+                resp = conn.getresponse()
+                raw = resp.read()
+            finally:
+                conn.close()
+
+        self.assertEqual(resp.status, 200)
+        self.assertIn(b": keep-alive\n\n", raw)
+        chunks, done = ChatCompletionBehaviorTests._parse_sse_chunks(raw)
+        self.assertTrue(done)
+        text = "".join(
+            c["choices"][0]["delta"].get("content", "")
+            for c in chunks
+            if c.get("choices")
+        )
+        self.assertEqual(text, "final answer")
+
+    def test_completion_log_includes_timestamp_ttft_and_thoughts(self):
+        sse_stream = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hello"}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":4,"thoughtsTokenCount":27}}}\n\n'
+        )
+        raw_stream = json.dumps({
+            "model": "gemini-4-neon-high",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        }).encode()
+
+        out_buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_buf), \
+             mock.patch.object(bridge, "call_upstream", return_value=io.BytesIO(sse_stream)):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=raw_stream,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(raw_stream))},
+                )
+                _ = conn.getresponse().read()
+            finally:
+                conn.close()
+
+        lines = [ln for ln in out_buf.getvalue().splitlines() if " completion " in ln]
+        self.assertEqual(len(lines), 1, out_buf.getvalue())
+        self.assertRegex(
+            lines[0],
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} completion model=gemini-4-neon-high stream=True "
+            r"seconds=\d+\.\d+ ttft=\d+\.\d+s tools=0 chars=5 pt=11 cached=0 ct=4 thoughts=27$",
+        )
+
+        # Non-streaming completion omits ttft (-), keeps timestamp and thoughts=
+        raw_nonstream = json.dumps({
+            "model": "gemini-4-neon-high",
+            "stream": False,
+            "messages": [{"role": "user", "content": "hi"}],
+        }).encode()
+        out_buf2 = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_buf2), \
+             mock.patch.object(bridge, "call_upstream", return_value=io.BytesIO(sse_stream)):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=raw_nonstream,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(raw_nonstream))},
+                )
+                _ = conn.getresponse().read()
+            finally:
+                conn.close()
+
+        lines2 = [ln for ln in out_buf2.getvalue().splitlines() if " completion " in ln]
+        self.assertEqual(len(lines2), 1, out_buf2.getvalue())
+        self.assertRegex(
+            lines2[0],
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} completion model=gemini-4-neon-high stream=False "
+            r"seconds=\d+\.\d+ ttft=- tools=0 chars=5 pt=11 cached=0 ct=4 thoughts=27$",
+        )
+
+        # Streaming tool call sets ttft as well
+        sse_tool = (
+            b'data: {"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"ping","args":{}}}]},'
+            b'"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2,"thoughtsTokenCount":3}}}\n\n'
+        )
+        out_buf3 = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_buf3), \
+             mock.patch.object(bridge, "call_upstream", return_value=io.BytesIO(sse_tool)):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=raw_stream,
+                    headers={"Content-Type": "application/json", "Content-Length": str(len(raw_stream))},
+                )
+                _ = conn.getresponse().read()
+            finally:
+                conn.close()
+
+        lines3 = [ln for ln in out_buf3.getvalue().splitlines() if " completion " in ln]
+        self.assertEqual(len(lines3), 1, out_buf3.getvalue())
+        self.assertRegex(
+            lines3[0],
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} completion model=gemini-4-neon-high stream=True "
+            r"seconds=\d+\.\d+ ttft=\d+\.\d+s tools=1 chars=0 pt=8 cached=0 ct=2 thoughts=3$",
+        )
+
+    def test_client_disconnect_logs_timestamped_line(self):
+        for exc_cls in (BrokenPipeError, ConnectionResetError):
+            class DisconnectHandler(bridge.Handler):
+                _exc = exc_cls
+
+                def setup(self):
+                    super().setup()
+                    orig_write = self.wfile.write
+
+                    def fail_on_sse_data(data):
+                        if b"data:" in data:
+                            raise self._exc("client closed")
+                        return orig_write(data)
+
+                    self.wfile.write = fail_on_sse_data
+
+            srv = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), DisconnectHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            port = srv.server_address[1]
+            try:
+                raw_payload = json.dumps({
+                    "model": "gemini-4-neon-high",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }).encode()
+                sse = b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}}\n\n'
+                out_buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", out_buf), \
+                     mock.patch.object(bridge, "call_upstream", return_value=io.BytesIO(sse)):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/v1/chat/completions",
+                            body=raw_payload,
+                            headers={"Content-Type": "application/json", "Content-Length": str(len(raw_payload))},
+                        )
+                        try:
+                            conn.getresponse().read()
+                        except Exception:
+                            pass
+                    finally:
+                        conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            lines = [ln for ln in out_buf.getvalue().splitlines() if "client_disconnect" in ln]
+            self.assertEqual(len(lines), 1, out_buf.getvalue())
+            self.assertRegex(
+                lines[0],
+                r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} client_disconnect model=gemini-4-neon-high stream=True seconds=\d+\.\d+$",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
