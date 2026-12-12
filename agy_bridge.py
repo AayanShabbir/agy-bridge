@@ -6,7 +6,7 @@ Request protocol (as observed against the CloudCode endpoint):
   POST https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse
   Headers:
     Authorization: Bearer <consumer OAuth access token>
-    User-Agent: antigravity/hub/2.15.0 (aidev_client; os_type=darwin; arch=arm64; cl=983516863)
+    User-Agent: antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=5902526466359296)
     Content-Type: application/json
   Body: {"project":"aicode-consumers","requestId":"...","request":{"contents":[...],
          "systemInstruction":{...},"tools":[...]?,"generationConfig":{"thinkingConfig":
@@ -22,9 +22,10 @@ OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thoug
 prefix only when asked (AGY_BRIDGE_THOUGHTS=1), otherwise skipped.
 """
 from collections import OrderedDict
-import atexit, gzip, hashlib, http.client, io, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import atexit, gzip, hashlib, hmac, http.client, io, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import identity
 from agy_tool_schema import (
     SCHEMA_KEEP as _SCHEMA_KEEP,
     claude_safe_schema as _claude_safe_schema,
@@ -49,7 +50,10 @@ TOKEN_FILE = os.environ.get("AGY_BRIDGE_TOKEN_FILE") or os.path.join(HOME, ".gem
 HOST = "daily-cloudcode-pa.googleapis.com"
 URL = f"https://{HOST}/v1internal:streamGenerateContent?alt=sse"
 PROJECT = "aicode-consumers"
-UA = "antigravity/cli/1.4.0 (aidev_client; os_type=darwin; arch=arm64)"
+UA = identity.user_agent()
+PROJECT_CACHE = os.path.join(CONFIG_DIR, "load_code_assist.json")
+_PROJECT_CACHE = {}
+_PROJECT_LOCK = threading.Lock()
 # Fallback only, used if the live catalog fetch fails. Advertised catalog is
 # restricted to Gemini 3.8 Flash, Claude Sonnet 5.5, Gemini 4 Argon, Hydrogen and Neon.
 STATIC_MODELS = ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
@@ -57,11 +61,12 @@ STATIC_MODELS = ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium
                  "gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered-xhigh", "gemini-4-hydrogen-sonar",
                  "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
                  "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", "gemini-3.8-flash-tiered",
-                 "claude-sonnet-5-5", "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low"]
+                 "claude-sonnet-5-5", "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low",
+                 "claude-opus-5-5", "claude-opus-5-5-high", "claude-opus-5-5-medium", "claude-opus-5-5-low"]
 MODELS = list(STATIC_MODELS)  # fallback; replaced by the live upstream catalog
 MODELS_REFRESH_S = 6 * 3600
 _MODELS_LOCK = threading.Lock()
-CATALOG_PREFIXES = ("gemini-3.8-flash", "claude-sonnet-5-5", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon")
+CATALOG_PREFIXES = ("gemini-3.8-flash", "claude-sonnet-5-5", "claude-opus-5-5", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon")
 
 def catalog_id_allowed(mid):
     """Picker/catalog allowlist. Unlisted request ids still pass through to upstream."""
@@ -70,12 +75,47 @@ def catalog_id_allowed(mid):
         return False
     return m.startswith(CATALOG_PREFIXES)
 
+def get_project(refresh=False):
+    """Return the loadCodeAssist project, cached for an hour."""
+    now = time.time()
+    with _PROJECT_LOCK:
+        if not refresh and _PROJECT_CACHE.get("project") and now < _PROJECT_CACHE.get("expires", 0):
+            return _PROJECT_CACHE["project"]
+    cached = None if refresh else identity.load_project_cache(PROJECT_CACHE)
+    if cached:
+        with _PROJECT_LOCK:
+            _PROJECT_CACHE.update(cached)
+        return cached["project"]
+    try:
+        data = _cloud_post(
+            "/v1internal:loadCodeAssist",
+            {},
+            headers=identity.headers(get_access_token(), None, identity.request_id()),
+            timeout=30,
+        )
+        project = identity.parse_project(data) or PROJECT
+        tier = ""
+        current = data.get("currentTier") if isinstance(data, dict) else None
+        if isinstance(current, dict):
+            tier = current.get("name") or current.get("id") or ""
+        cache = identity.save_project_cache(PROJECT_CACHE, project, tier)
+        with _PROJECT_LOCK:
+            _PROJECT_CACHE.update(cache)
+        return project
+    except Exception as e:
+        logerr(f"loadCodeAssist failed: {e}")
+        with _PROJECT_LOCK:
+            _PROJECT_CACHE.update({"project": PROJECT, "tier": "", "expires": time.time() + 60, "source": "fallback"})
+        return PROJECT
+
+
 def fetch_upstream_models():
     """Model IDs AGY currently serves (fetchAvailableModels), image-only models excluded."""
+    project = get_project()
     data = _cloud_post(
         "/v1internal:fetchAvailableModels",
-        {"project": PROJECT},
-        headers={"Authorization": f"Bearer {get_access_token()}", "User-Agent": UA, "Content-Type": "application/json"},
+        {"project": project},
+        headers=identity.headers(get_access_token(), project, identity.request_id()),
         timeout=30,
     )
     ids = {m for m in (data.get("models") or {})
@@ -108,6 +148,7 @@ MODEL_ALIASES = {
     "claude-sonnet-5-5-medium": "claude-sonnet-5-5-medium",
     "claude-sonnet-5-5-high": "claude-sonnet-5-5-high",
     "claude-sonnet-5-5": "claude-sonnet-5-5-medium",
+    "claude-opus-5-5": "claude-opus-5-5-medium",
 }
 
 # Request-body capture for diagnosis: `touch $AGY_BRIDGE_HOME/DUMPS_ON` writes every
@@ -131,6 +172,7 @@ _STATS = {'requests': 0, 'last_ts': 0, 'errors': 0}
 _STATS_LOCK = threading.Lock()
 
 _tok_lock = threading.Lock()
+_tok_refresh_lock = threading.Lock()
 
 # ---- Thought signature store (in-memory LRU + SQLite WAL) ----
 
@@ -244,6 +286,7 @@ def sig_prune(max_age_days=7):
             con = _sig_db()
             cur = con.execute("DELETE FROM sigs WHERE ts < ?", (cutoff,))
             con.commit()
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return cur.rowcount
     except Exception:
         return 0
@@ -323,6 +366,11 @@ def get_access_token():
                 return cached["access_token"]
         except Exception:
             pass
+    # Single-flight: one refresh, other callers wait and then reuse the token.
+    with _tok_refresh_lock:
+        with _tok_lock:
+            if _tok["access_token"] and time.time() < _tok["expires"] - 120:
+                return _tok["access_token"]
         client = load_oauth_client()
         rt = load_refresh_token()
         data = urllib.parse.urlencode({
@@ -332,7 +380,8 @@ def get_access_token():
         with urllib.request.urlopen(req, timeout=30) as r:
             o = json.load(r)
         tok = {"access_token": o["access_token"], "expires": time.time() + o.get("expires_in", 3600)}
-        _tok.update(tok)
+        with _tok_lock:
+            _tok.update(tok)
         tmp_path = None
         try:
             cache_dir = os.path.dirname(TOKEN_CACHE) or "."
@@ -341,6 +390,7 @@ def get_access_token():
                 tmp_path = tf.name
                 json.dump(tok, tf)
             os.replace(tmp_path, TOKEN_CACHE)
+            os.chmod(TOKEN_CACHE, 0o600)
         except Exception:
             if tmp_path:
                 try:
@@ -593,14 +643,33 @@ def _cloud_stream(path, body_bytes, headers=None, timeout=180):
         raise urllib.error.HTTPError(f"https://{HOST}{path}", resp.status, resp.reason, resp.headers, io.BytesIO(raw))
     return _PooledResponse(conn, resp)
 
-def call_upstream(body_bytes, timeout=180):
+def _retry_after(headers, default=1.0, cap=10.0):
+    try:
+        raw = headers.get("Retry-After") if headers else None
+        if raw is None:
+            return default
+        return max(0.0, min(float(raw), cap))
+    except Exception:
+        return default
+
+def call_upstream(body_bytes, timeout=180, headers=None, meta=None):
     for attempt in range(2):
         at = get_access_token()
+        if headers:
+            hdrs = dict(headers)
+        elif meta:
+            hdrs = identity.headers(
+                at, meta.get("project"), meta.get("req_id"),
+                meta.get("prompt"), meta.get("trajectory"),
+            )
+        else:
+            hdrs = {"User-Agent": UA, "Content-Type": "application/json"}
+        hdrs["Authorization"] = f"Bearer {at}"
         try:
             return _cloud_stream(
                 "/v1internal:streamGenerateContent?alt=sse",
                 body_bytes,
-                headers={"Authorization": f"Bearer {at}", "User-Agent": UA, "Content-Type": "application/json"},
+                headers=hdrs,
                 timeout=timeout,
             )
         except urllib.error.HTTPError as e:
@@ -610,6 +679,13 @@ def call_upstream(body_bytes, timeout=180):
                 except Exception:
                     pass
                 _invalidate_token(at)
+                continue
+            if e.code == 429 and attempt == 0:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                time.sleep(_retry_after(e.headers))
                 continue
             raise
     raise RuntimeError("unreachable")
@@ -795,7 +871,7 @@ def _degrade_tool_parts(req):
     return req
 
 
-def build_request(model, messages, tools, tool_choice, stream, request_id, params=None):
+def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None):
     contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
     request = {"contents": contents}
     if system_parts:
@@ -835,7 +911,7 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
     sid = str(params.get("user") or params.get("session_id") or "")
     request["sessionId"] = sid if sid else f"sess-{h.hexdigest()[:20]}"
     upstream_model = MODEL_ALIASES.get(model, model)
-    return {"project": PROJECT, "requestId": request_id, "request": request,
+    return {"project": project or PROJECT, "requestId": request_id, "request": request,
             "model": upstream_model, "userAgent": "antigravity", "requestType": "agent"}
 
 # ---- Response -> OpenAI chunks ----
@@ -873,6 +949,37 @@ def _finish_reason(finish, tool_calls):
         return "length"
     return "stop"
 
+def _prompt_text(messages):
+    for msg in reversed(messages or []):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return ""
+
+
+def _api_key():
+    key = os.environ.get("AGY_BRIDGE_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        with open(os.path.join(CONFIG_DIR, "api_key")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _authorized(handler):
+    key = _api_key()
+    if not key:
+        return True  # loopback dev mode; deploy writes state/api_key
+    got = handler.headers.get("Authorization", "")
+    return hmac.compare_digest(got, f"Bearer {key}")
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, fmt, *a):
@@ -898,7 +1005,10 @@ class Handler(BaseHTTPRequestHandler):
                 errs = _STATS["errors"]
             with _MODELS_LOCK:
                 models = list(MODELS)
-            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT})
+            with _PROJECT_LOCK:
+                project = _PROJECT_CACHE.get("project") or PROJECT
+                project_source = _PROJECT_CACHE.get("source") or ""
+            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "identity": {"ua": UA, "project": project, "project_source": project_source}})
         elif self.path == "/v1/models":
             with _MODELS_LOCK:
                 models = list(MODELS)
@@ -910,22 +1020,38 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions":
             self._json(404, {"error": {"message": "not found"}})
             return
+        if not _authorized(self):
+            self._json(401, {"error": {"message": "unauthorized"}})
+            return
         try:
             n = int(self.headers.get("Content-Length", "0") or 0)
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception as e:
             self._json(400, {"error": {"message": f"bad json: {e}"}})
             return
-        model = body.get("model", "gemini-3.8-flash-high")
+        model = body.get("model", "gemini-4-hydrogen-high")
         stream = bool(body.get("stream"))
         with _STATS_LOCK:
             _STATS['requests'] += 1
             _STATS['last_ts'] = time.time()
             req_num = _STATS['requests']
         print(f"REQ {req_num} model={model} stream={stream}", flush=True)
-        rid = f"direct-{int(time.time()*1000)}-{os.getpid()}-{req_num}"
-        req = build_request(model, body.get("messages") or [], body.get("tools"),
-                            body.get("tool_choice"), stream, rid, params=body)
+        rid = identity.request_id()
+        try:
+            project = get_project()
+            req = build_request(model, body.get("messages") or [], body.get("tools"),
+                                body.get("tool_choice"), stream, rid, params=body, project=project)
+            meta = {
+                "project": project,
+                "req_id": rid,
+                "prompt": _prompt_text(body.get("messages")),
+                "trajectory": req["request"].get("sessionId"),
+            }
+        except Exception as e:
+            with _STATS_LOCK:
+                _STATS['errors'] += 1
+            self._json(502, {"error": {"message": f"request build: {e}", "type": "upstream_error"}})
+            return
         payload = json.dumps(req, separators=(",", ":")).encode()
         if os.path.exists(DUMP_SENTINEL):
             try:
@@ -937,7 +1063,7 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.time()
         t0_mono = time.monotonic()
         try:
-            resp = call_upstream(payload)
+            resp = call_upstream(payload, meta=meta)
         except urllib.error.HTTPError as e:
             try:
                 err = e.read().decode("utf-8", "replace")[:2000]
@@ -953,10 +1079,11 @@ class Handler(BaseHTTPRequestHandler):
             if e.code == 400 and "thought_signature" in err:
                 try:
                     req2 = build_request(model, body.get("messages") or [], body.get("tools"),
-                                         body.get("tool_choice"), stream, rid + "-degraded", params=body)
+                                         body.get("tool_choice"), stream, rid + "-degraded", params=body,
+                                         project=project)
                     _degrade_tool_parts(req2)
                     logerr("retrying with degraded tool parts (unsigned history)")
-                    resp = call_upstream(json.dumps(req2, separators=(",", ":")).encode())
+                    resp = call_upstream(json.dumps(req2, separators=(",", ":")).encode(), meta=meta)
                 except urllib.error.HTTPError as e2:
                     with _STATS_LOCK:
                         _STATS['errors'] += 1
@@ -979,8 +1106,18 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 with _STATS_LOCK:
                     _STATS['errors'] += 1
-                self._json(e.code if e.code in (429, 503) else 502, {
-                    "error": {"message": f"upstream {e.code}: {err}", "type": "upstream_error"}})
+                if e.code == 403:
+                    low = err.lower()
+                    if "tos_violation" in low or "terms of service" in low:
+                        kind = "tos_violation"
+                    elif "valid license" in low:
+                        kind = "license_required"
+                    else:
+                        kind = "forbidden"
+                    self._json(403, {"error": {"message": f"upstream 403: {err}", "type": kind}})
+                else:
+                    self._json(e.code if e.code in (429, 503) else 502, {
+                        "error": {"message": f"upstream {e.code}: {err}", "type": "upstream_error"}})
                 return
         except Exception as e:
             with _STATS_LOCK:

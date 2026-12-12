@@ -32,10 +32,10 @@ archives contain the runnable modules.
 
    ```sh
    mkdir -p ~/.local/share/agy-bridge-neon
-   cp agy_bridge.py agy_tool_schema.py ~/.local/share/agy-bridge-neon/
+   cp agy_bridge.py agy_tool_schema.py identity.py ~/.local/share/agy-bridge-neon/
    ```
 
-   `agy_bridge.py` imports `agy_tool_schema` from the same directory at startup.
+   `agy_bridge.py` imports `agy_tool_schema` and `identity` from the same directory at startup.
 
 2. **Keep local state separate.** Store `oauth_client.json`, `token_cache.json`,
    `signatures.db*`, logs, and dumps in `AGY_BRIDGE_HOME` (default
@@ -43,8 +43,8 @@ archives contain the runnable modules.
    alongside another bridge instance, set distinct `AGY_BRIDGE_HOME` and
    `AGY_BRIDGE_PORT` values for each.
 
-3. **Upgrade.** Extract the new release archive, overwrite both
-   `agy_bridge.py` and `agy_tool_schema.py` together in your install directory,
+3. **Upgrade.** Extract the new release archive, overwrite `agy_bridge.py`,
+   `agy_tool_schema.py`, and `identity.py` together in your install directory,
    and restart the bridge. State in `AGY_BRIDGE_HOME` is preserved.
 
 ## Setup
@@ -88,6 +88,10 @@ archives contain the runnable modules.
 | `AGY_BRIDGE_PORT` | `8794` | Localhost port to listen on. |
 | `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Refresh-token file to read. |
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
+| `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
+| `AGY_BRIDGE_APP_VERSION` | `2.40.0` | Version used in the default `User-Agent`. |
+| `AGY_BRIDGE_BUILD` | `5902526466359296` | Build suffix used in the default `User-Agent`. |
+| `AGY_BRIDGE_API_KEY` | unset | When set (or `api_key` exists in `AGY_BRIDGE_HOME`), require `Authorization: Bearer <key>` on completions. |
 
 Diagnostic dumps are off unless you create the file `DUMPS_ON` inside
 `AGY_BRIDGE_HOME`. The dumps can contain your prompts, so keep them private.
@@ -98,7 +102,7 @@ Point any OpenAI-compatible client at:
 
 ```
 base_url = http://127.0.0.1:8794/v1
-api_key  = any non-empty string (the bridge does not check it)
+api_key  = any non-empty string by default; if AGY_BRIDGE_API_KEY (or api_key in AGY_BRIDGE_HOME) is set, use that exact value
 ```
 
 Check it is up:
@@ -123,7 +127,9 @@ python3 -m unittest discover -s tests -v
 ```
 agy_bridge.py          HTTP bridge entrypoint, OAuth, SSE, pooling, request/response mapping (stdlib only)
 agy_tool_schema.py     pure OpenAI tool-schema to CloudCode functionDeclarations conversion (stdlib only)
+identity.py            wire-identity helpers: User-Agent, correlation headers, project cache
 tests/test_bridge.py   offline unit and HTTP tests
+tests/test_identity.py offline identity/project-cache tests
 config.example.json    shape of oauth_client.json, with placeholder values
 .env.example           documented environment variables
 ```

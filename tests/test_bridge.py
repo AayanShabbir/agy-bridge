@@ -610,7 +610,7 @@ class Phase1AndRound2Tests(unittest.TestCase):
             rids = []
             rids_lock = threading.Lock()
 
-            def fake_upstream(payload, timeout=180):
+            def fake_upstream(payload, timeout=180, **kwargs):
                 obj = json.loads(payload)
                 with rids_lock:
                     rids.append(obj["requestId"])
@@ -1148,6 +1148,189 @@ class Phase2ReliabilityTests(unittest.TestCase):
                 lines[0],
                 r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} client_disconnect model=gemini-4-neon-high stream=True seconds=\d+\.\d+$",
             )
+
+
+class DirectIdentityTests(unittest.TestCase):
+    """Wire identity, project discovery, token single-flight, and local auth."""
+
+    def test_build_request_project_override(self):
+        req = bridge.build_request(
+            "gemini-4-neon-high",
+            [{"role": "user", "content": "hi"}],
+            None,
+            None,
+            False,
+            "rid",
+            project="proj-x",
+        )
+        self.assertEqual(req["project"], "proj-x")
+
+    def test_load_code_assist_cached_once(self):
+        saved = (bridge.PROJECT_CACHE, dict(bridge._PROJECT_CACHE))
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge.PROJECT_CACHE = os.path.join(tmp, "project.json")
+            bridge._PROJECT_CACHE.clear()
+            try:
+                with mock.patch.object(
+                    bridge, "_cloud_post", return_value={"cloudaicompanionProject": "proj-x"}
+                ) as post, mock.patch.object(bridge, "get_access_token", return_value="tok"):
+                    self.assertEqual(bridge.get_project(), "proj-x")
+                    self.assertEqual(bridge.get_project(), "proj-x")
+                    self.assertEqual(post.call_count, 1)
+            finally:
+                bridge.PROJECT_CACHE = saved[0]
+                bridge._PROJECT_CACHE.clear()
+                bridge._PROJECT_CACHE.update(saved[1])
+
+    def test_load_code_assist_body_is_empty(self):
+        saved = (bridge.PROJECT_CACHE, dict(bridge._PROJECT_CACHE))
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge.PROJECT_CACHE = os.path.join(tmp, "project.json")
+            bridge._PROJECT_CACHE.clear()
+            try:
+                with mock.patch.object(bridge, "_cloud_post", return_value={}) as post, \
+                     mock.patch.object(bridge, "get_access_token", return_value="tok"):
+                    bridge.get_project()
+                self.assertEqual(post.call_args[0][1], {})
+                self.assertNotIn("X-Goog-User-Project", post.call_args[1]["headers"])
+            finally:
+                bridge.PROJECT_CACHE = saved[0]
+                bridge._PROJECT_CACHE.clear()
+                bridge._PROJECT_CACHE.update(saved[1])
+
+    def test_single_flight_refresh(self):
+        saved = (bridge.OAUTH_FILE, bridge.TOKEN_CACHE, dict(bridge._tok))
+        calls = []
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"access_token": "tok", "expires_in": 3600}).encode()
+
+        def fake_urlopen(req, timeout=30):
+            calls.append(1)
+            time.sleep(0.1)
+            return FakeResponse()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge.OAUTH_FILE = os.path.join(tmp, "oauth.json")
+            bridge.TOKEN_CACHE = os.path.join(tmp, "token.json")
+            bridge._tok.update({"access_token": None, "expires": 0})
+            with open(bridge.OAUTH_FILE, "w") as f:
+                json.dump({"client_id": "id", "client_secret": "secret"}, f)
+            results = []
+            try:
+                with mock.patch.object(bridge, "load_refresh_token", return_value="rt"), \
+                     mock.patch.object(bridge.urllib.request, "urlopen", side_effect=fake_urlopen):
+                    threads = [
+                        threading.Thread(target=lambda: results.append(bridge.get_access_token()))
+                        for _ in range(2)
+                    ]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=5)
+            finally:
+                bridge.OAUTH_FILE, bridge.TOKEN_CACHE = saved[0], saved[1]
+                bridge._tok.clear()
+                bridge._tok.update(saved[2])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(results, ["tok", "tok"])
+
+    def test_call_upstream_uses_identity_meta(self):
+        seen = {}
+
+        def fake_stream(path, body_bytes, headers=None, timeout=180):
+            seen.update(headers or {})
+            return "ok"
+
+        with mock.patch.object(bridge, "get_access_token", return_value="t"), \
+             mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream):
+            self.assertEqual(
+                bridge.call_upstream(b"{}", meta={"project": "p", "req_id": "r", "prompt": "hi", "trajectory": "s"}),
+                "ok",
+            )
+        self.assertEqual(seen["X-Goog-User-Project"], "p")
+        self.assertEqual(seen["X-Aicode-Request-Id"], "r")
+        self.assertEqual(seen["X-Aicode-Trajectory-Id"], "s")
+        self.assertIn("X-Aicode-Prompt-Id", seen)
+
+    def test_429_retries_with_retry_after(self):
+        calls = []
+
+        def fake_stream(path, body_bytes, headers=None, timeout=180):
+            calls.append(1)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(
+                    "https://example.invalid", 429, "Too Many Requests",
+                    {"Retry-After": "0"}, io.BytesIO(b"slow down"),
+                )
+            return "ok"
+
+        with mock.patch.object(bridge, "get_access_token", return_value="t"), \
+             mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream), \
+             mock.patch.object(bridge.time, "sleep") as sleep:
+            self.assertEqual(bridge.call_upstream(b"{}"), "ok")
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once()
+
+    def test_403_not_retried(self):
+        calls = []
+
+        def fake_stream(path, body_bytes, headers=None, timeout=180):
+            calls.append(1)
+            raise urllib.error.HTTPError(
+                "https://example.invalid", 403, "Forbidden", {},
+                io.BytesIO(b'{"error":{"reason":"TOS_VIOLATION"}}'),
+            )
+
+        with mock.patch.object(bridge, "get_access_token", return_value="t"), \
+             mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream):
+            with self.assertRaises(urllib.error.HTTPError):
+                bridge.call_upstream(b"{}")
+        self.assertEqual(len(calls), 1)
+
+    def test_chat_requires_bearer_when_key_configured(self):
+        srv = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), bridge.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        raw = json.dumps({
+            "model": "gemini-4-neon-high",
+            "stream": False,
+            "messages": [{"role": "user", "content": "hi"}],
+        }).encode()
+        sse = b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}\n\n'
+        old = os.environ.get("AGY_BRIDGE_API_KEY")
+        os.environ["AGY_BRIDGE_API_KEY"] = "test-key"
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("POST", "/v1/chat/completions", body=raw,
+                         headers={"Content-Type": "application/json", "Content-Length": str(len(raw))})
+            self.assertEqual(conn.getresponse().status, 401)
+            conn.close()
+
+            with mock.patch.object(bridge, "get_project", return_value="proj"), \
+                 mock.patch.object(bridge, "get_access_token", return_value="tok"), \
+                 mock.patch.object(bridge, "call_upstream", return_value=io.BytesIO(sse)):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("POST", "/v1/chat/completions", body=raw,
+                             headers={"Content-Type": "application/json",
+                                      "Content-Length": str(len(raw)),
+                                      "Authorization": "Bearer test-key"})
+                self.assertEqual(conn.getresponse().status, 200)
+                conn.close()
+        finally:
+            if old is None:
+                os.environ.pop("AGY_BRIDGE_API_KEY", None)
+            else:
+                os.environ["AGY_BRIDGE_API_KEY"] = old
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
