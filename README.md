@@ -17,8 +17,10 @@ OpenAI-style client can talk to it.
 ## Requirements
 
 - Python 3.9 or newer (tested with Python 3.12.13; the test suite also runs on 3.9.6).
-- Standard library only for the default HTTP/1.1 path. HTTP/2 parity needs the
-  optional `httpx[http2]` dependency (see `requirements.txt`).
+- Standard library only for the default HTTP/1.1 path. The upstream transport
+  defaults to `AGY_BRIDGE_HTTP=auto`, which uses HTTP/2 when the optional
+  `httpx[http2]` dependency is installed and silently falls back to HTTP/1.1
+  when it is not (see `requirements.txt`).
 - A Google account that already has a CloudCode-backed refresh token on the machine
   (see Setup, step 2).
 
@@ -118,7 +120,7 @@ archives contain the runnable modules.
 | `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Pin one refresh-token file; when set, no account fallback and it outranks `AGY_BRIDGE_TOKEN_SOURCE`. |
 | `AGY_BRIDGE_TOKEN_SOURCE` | `file` | `keychain` reads the app's unified refresh token from the macOS Keychain (`gemini` / `antigravity-unified`) and skips the `~/.gemini` fallbacks. |
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
-| `AGY_BRIDGE_HTTP` | `1.1` | Upstream HTTP mode: `1.1`, `h2` (httpx HTTP/2 parity), or `auto` (h2 then 1.1 fallback). |
+| `AGY_BRIDGE_HTTP` | `auto` | Upstream HTTP mode: `auto` (h2 when `httpx[http2]` is installed, else 1.1), `h2` (httpx HTTP/2, fails loudly without httpx), or `1.1` (stdlib only). `/health` reports the effective mode as `http_mode`. |
 | `AGY_BRIDGE_QUOTA_HEADER` | `0` | `1` sends `X-Goog-User-Project` for an owned project. Off by default; it can 403 with `SERVICE_DISABLED`. |
 | `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
 | `AGY_BRIDGE_APP_VERSION` | `2.40.0` | Version used in the default `User-Agent`. |

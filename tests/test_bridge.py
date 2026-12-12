@@ -1630,6 +1630,28 @@ class WireParityTests(unittest.TestCase):
              mock.patch.object(bridge, "_cloud_request", return_value=(object(), _Resp())):
             self.assertEqual(bridge._cloud_stream("/x", b"{}", {}).status, 200)
 
+    def test_auto_reports_h2_when_httpx_available(self):
+        with mock.patch.object(bridge, "_HTTP_MODE", "auto"), \
+             mock.patch.object(bridge, "_http2_available", return_value=True):
+            self.assertEqual(bridge._effective_http_mode(), "h2")
+
+    def test_auto_uses_1_1_without_httpx(self):
+        class _Resp:
+            status = 200
+            reason = "OK"
+            headers = {}
+        with mock.patch.object(bridge, "_HTTP_MODE", "auto"), \
+             mock.patch.object(bridge, "_http2_available", return_value=False), \
+             mock.patch.object(bridge, "_h2_stream", side_effect=AssertionError("h2 attempted")), \
+             mock.patch.object(bridge, "_cloud_request", return_value=(object(), _Resp())):
+            self.assertEqual(bridge._effective_http_mode(), "1.1")
+            self.assertEqual(bridge._cloud_stream("/x", b"{}", {}).status, 200)
+
+    def test_explicit_h2_still_reported(self):
+        with mock.patch.object(bridge, "_HTTP_MODE", "h2"), \
+             mock.patch.object(bridge, "_http2_available", return_value=False):
+            self.assertEqual(bridge._effective_http_mode(), "h2")
+
     def test_frame_continuation_extracts_token(self):
         self.assertEqual(bridge._frame_continuation({"response": {"continuationToken": "t1"}}), "t1")
         self.assertEqual(bridge._frame_continuation({"continuationToken": "t2"}), "t2")

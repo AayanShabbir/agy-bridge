@@ -34,3 +34,9 @@ DUMPS_ON
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Transport probe build artifacts and captured bytes (large, reproducible)
+docs/re/transport-probes/output/
+docs/re/transport-probes/client_go_boring
+docs/re/transport-probes/client_go_plain
+docs/re/transport-probes/client_h2_go

@@ -548,8 +548,28 @@ _POOL = []
 _POOL_LOCK = threading.Lock()
 _POOL_MAX = 8
 _POOL_IDLE_TTL = 55.0
-# Upstream HTTP mode: "1.1" (default), "h2" (httpx HTTP/2 only), "auto" (h2 then fallback).
-_HTTP_MODE = (os.environ.get("AGY_BRIDGE_HTTP") or "1.1").strip().lower()
+# Upstream HTTP mode: "auto" (default: h2 when httpx is installed, else 1.1), "1.1", "h2".
+_HTTP_MODE = (os.environ.get("AGY_BRIDGE_HTTP") or "auto").strip().lower()
+_HTTP2_AVAILABLE = None
+
+
+def _http2_available():
+    """True when httpx is importable; auto degrades silently to 1.1 when it is not."""
+    global _HTTP2_AVAILABLE
+    if _HTTP2_AVAILABLE is None:
+        try:
+            import httpx  # noqa: F401
+            _HTTP2_AVAILABLE = True
+        except ImportError:
+            _HTTP2_AVAILABLE = False
+    return _HTTP2_AVAILABLE
+
+
+def _effective_http_mode():
+    """Mode that will actually be attempted: auto resolves to h2 or 1.1."""
+    if _HTTP_MODE == "auto":
+        return "h2" if _http2_available() else "1.1"
+    return _HTTP_MODE
 _RETRYABLE_NET = (
     http.client.RemoteDisconnected,
     BrokenPipeError,
@@ -792,7 +812,7 @@ def _h2_stream(path, body_bytes, headers, timeout):
 
 def _cloud_stream(path, body_bytes, headers=None, timeout=180):
     body_bytes, hdrs = _maybe_gzip(body_bytes, headers)
-    if _HTTP_MODE in ("h2", "auto", "2"):
+    if _effective_http_mode() in ("h2", "2"):
         try:
             return _h2_stream(path, body_bytes, hdrs, timeout)
         except Exception as e:
@@ -1303,7 +1323,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get("AGY_BRIDGE_PROJECT", "").strip():
                 project = os.environ["AGY_BRIDGE_PROJECT"].strip()
                 project_source = "env"
-            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "token_source": token_source(), "identity": {"ua": UA, "project": project, "project_source": project_source}})
+            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "http_mode": _effective_http_mode(), "token_source": token_source(), "identity": {"ua": UA, "project": project, "project_source": project_source}})
         elif self.path == "/v1/models":
             with _MODELS_LOCK:
                 models = list(MODELS)

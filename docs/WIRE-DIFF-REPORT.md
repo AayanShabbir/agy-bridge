@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Repo state:** `main` @ `723a125` (wire-parity branch merged, 106 tests passing)
-**Bridge instance measured:** `AGY_BRIDGE_HOME=~/.config/agy-bridge-unified`, `AGY_BRIDGE_TOKEN_SOURCE=keychain`, `AGY_BRIDGE_PROJECT=veta-507321`, HTTP mode left at its code default.
+**Bridge instance measured:** `AGY_BRIDGE_HOME=~/.config/agy-bridge-unified`, `AGY_BRIDGE_TOKEN_SOURCE=keychain`, `AGY_BRIDGE_PROJECT=veta-507321`, HTTP mode left at its code default (`auto` since 2026-12-12: h2 when httpx is installed, else 1.1).
 
 Evidence labels: `[OBS]` observed live or executed; `[CODE]` read from app binary/Electron bundle or bridge source; `[INF]` inferred, not captured; `[UNK]` no evidence either way.
 
@@ -89,8 +89,8 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 1 | OAuth client | `884…` unified (or `107…` personal) | operator file; now able to be `884…` | **closed by configuration** | yes, done |
 | 2 | Refresh token provenance | Keychain `gemini`/`antigravity-unified` | `AGY_BRIDGE_TOKEN_SOURCE=keychain` reads the same item | **closed** | yes, done |
 | 3 | Token audience (`azp`) | `884…` | `884…` when configured as above | **identical** | — |
-| 4 | HTTP version | HTTP/2 (Go client, ALPN h2) | HTTP/1.1 by code default; `AGY_BRIDGE_HTTP=auto` upgrades via httpx | **different by default** | partly; needs `auto` + httpx |
-| 5 | TLS stack / fingerprint | BoringSSL (`boringcrypto` build tag) | OpenSSL via Python `ssl` or httpx | **unreachable** | no, not on this stack |
+| 4 | HTTP version | HTTP/2 (Go client, ALPN h2) | HTTP/2 when `httpx[http2]` is installed (`AGY_BRIDGE_HTTP` now defaults to `auto`); falls back to HTTP/1.1 otherwise | **closer by default, not parity** | partly; httpx h2 closes ALPN and version, header order still differs |
+| 5 | TLS stack / fingerprint | Go `crypto/tls` (the app is built with `boringcrypto`, which swaps primitives only, so the ClientHello is Go's) `[OBS]` | OpenSSL via Python `ssl` or httpx `[OBS]` | **different: Go vs OpenSSL** | fingerprint is measurable, matching it is not reachable on this stack |
 | 6 | User-Agent | `antigravity/hub/2.40.0 (…)` | same string | **identical, punctuation inferred** | — |
 | 7 | `X-Aicode-Request-Id` | `req_vrtx_<24 alnum>` | `req_vrtx_<24 base62>` | **format identical, alphabet differs** | near-zero value |
 | 8 | `X-Aicode-Prompt-Id` | unknown generator | `p-` + sha256(prompt)[:24] | **guessed format** | needs capture |
@@ -101,7 +101,7 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 13 | `x-goog-sherlog-Link` | present | absent unless supplied | **missing** | need format |
 | 14 | `X-Goog-Ext-525006001-bin` | present (protobuf/binary ext) | absent unless supplied | **missing** | need value |
 | 15 | `X-Vertex-AI-LLM-Shared-Request-Type`, `X-Vertex-AI-Labels` | present | absent unless supplied | **missing** | need values |
-| 16 | `goog-originating-logical-product-id`, `goog-originating-service-id` | present | absent unless supplied | **missing** | need values |
+| 16 | `goog-originating-logical-product-id`, `goog-originating-service-id` | unclear (see note below) | absent unless supplied | **missing** | need values |
 | 17 | `x-host-ide-version` | `2.40.0` | `2.40.0` | **identical** | — |
 | 18 | `x-host-browser-enabled` | present (`true`?) | `true` | **likely identical** | — |
 | 19 | Jetski trio | remote-control mode only | absent unless supplied | **correctly absent** | — |
@@ -119,6 +119,8 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 31 | Volume / cadence | one interactive session | thread-per-request, unbounded | **different** | policy, not code |
 | 32 | Local API | CSRF-gated gRPC/Connect on loopback | OpenAI HTTP + static bearer | **different trust boundary** | n/a |
 
+Note on rows 11–16: the two `goog-originating-*` names were located as **entries inside the `X-Vertex-AI-Labels` map**, not proven standalone request headers, and the sherlog name appears in response/debug paths (`printDebugInfo`, `(*ResponseStream).receiveLocked`, `httpErrorFromResponse`). Both are therefore "name present in the binary, request-side use unproven" (`[CODE]` for the name, `[UNK]` for the actual request header). See `docs/re/header-values.md`.
+
 ---
 
 ## 3. What a server can actually key on
@@ -127,20 +129,29 @@ Ordered by how cheap the signal is to use:
 
 1. **`azp`/`aud` of the bearer token** — now matches (row 1–3).
 2. **`User-Agent`** — matches (row 6).
-3. **Header set completeness** — still distinguishable: the bridge omits `X-Aicode-Account-Track`, sherlog, extension, Vertex, originating-product, and (by default) `X-Goog-User-Project` (rows 11–16).
-4. **HTTP/2 + TLS fingerprint** — distinguishable: HTTP/1.1 by default, OpenSSL handshake (rows 4–5).
+3. **Header set completeness** — still distinguishable: the bridge omits `X-Aicode-Account-Track`, sherlog, extension, Vertex, originating-product, and (by default) `X-Goog-User-Project` (rows 11–16; for rows 13–16 the app's request-side use is itself unproven).
+4. **HTTP/2 + TLS fingerprint** — still distinguishable: HTTP/2 is now the default when httpx is installed, but the handshake is OpenSSL rather than Go `crypto/tls` and the h2 header order differs (rows 4–5).
 5. **Wrapper field set** — closer: `userPromptId` is now sent and `enabledCreditTypes` fills when the operator supplies it (rows 22–23).
 6. **Identifier shapes** — partially distinguishable: prompt/trajectory ids have the wrong derivation even though they look plausible (rows 8–9).
 7. **Volume and retry behaviour** — distinguishable and the most likely enforcement signal in practice.
 
-Rows 3, 5, and 7 are closed. Rows 11–16 are representable but unfilled. Rows 4–5 are the hard wall. Rows 22–23 are now emitted (23 opt-in); rows 8–9 and 24–26 need one capture to finish.
+Rows 3, 5, and 7 are closed. Rows 11–16 are representable but unfilled, and for rows 13–16 even the app's request-side use is unproven. Rows 4–5 improve but do not close: h2 covers ALPN and version, not header order or the TLS handshake. Rows 22–23 are now emitted (23 opt-in); rows 8–9 and 24–26 need one capture to finish.
 
-## 4. What one packet capture would settle
+## 4. Measured transport and header evidence
+
+Two measurement reports back the corrections above. They are the evidence, not a claim of parity:
+
+- `docs/re/transport.md` — ClientHello captures from local Go builds and from Python `ssl`/`httpx`/`curl_cffi`. Key result `[OBS]`: a `GOEXPERIMENT=boringcrypto` Go build emits a ClientHello byte-identical to plain Go after normalisation, so `boringcrypto` swaps crypto primitives only and the app's handshake is Go `crypto/tls`. httpx with `http2=True` does offer ALPN `h2` and completes a handshake, but its ClientHello is OpenSSL's, not Go's, and its h2 header order (pseudo-header order, `accept-encoding` position and value) differs from Go's client. h2 closes the version gap, not the fingerprint.
+- `docs/re/header-values.md` — static disassembly of the app binary. Key result: the two `goog-originating-*` names are map entries built by `vertexAILabels` for `X-Vertex-AI-Labels`, and the sherlog reference sits in response/debug code paths, so neither is proven to be a request header the app sends.
+
+What remains unresolved after those reports: whether the app's Go 1.28-RC ClientHello differs from the local 1.27.1 capture in group IDs; the full serialised `X-Vertex-AI-Labels` value (map ordering, conditional fields); the `X-Goog-Ext-525006001-bin` descriptor and full stream-ID recipe; `X-Vertex-AI-LLM-Shared-Request-Type` normalisation cases; and any live-request proof for rows 11–16, which still needs a capture.
+
+## 5. What one packet capture would settle
 
 `userPromptId` is now emitted and equals the `X-Aicode-Prompt-Id` value; that equality is an inference from the app having one prompt id per turn, not a captured fact.
 
 Everything currently marked `[UNK]` or "needs value": the per-request header values for rows 11, 13–16; the exact body for rows 22–26; the prompt/trajectory id generators. The method already documented is a TLS-terminating proxy with a leaf cert plus `SSL_CERT_FILE` exported to the language server, and it leaves a root CA and live tokens behind unless cleaned.
 
-## 5. Honest bottom line
+## 6. Honest bottom line
 
-With the unified client and the keychain source, the bridge now presents the same OAuth identity, the same UA, the same endpoint, the same auth scheme, and the same SSE contract as the official client. It still differs in transport (HTTP/1.1 + OpenSSL), in header completeness, and in body wrapper fields, and those three are exactly the layers a backend can inspect without parsing semantics. Account-level enforcement on the tested account blocks generation regardless of any of this: `loadCodeAssist` returns 200 with `standard-tier` while `streamGenerateContent` returns `403 TOS violation`.
+With the unified client and the keychain source, the bridge now presents the same OAuth identity, the same UA, the same endpoint, the same auth scheme, and the same SSE contract as the official client. The upstream transport now defaults to HTTP/2 when `httpx[http2]` is installed, but it still differs in TLS stack (OpenSSL rather than Go `crypto/tls`), in h2 header order, in header completeness, and in body wrapper fields, and those are exactly the layers a backend can inspect without parsing semantics. Account-level enforcement on the tested account blocks generation regardless of any of this: `loadCodeAssist` returns 200 with `standard-tier` while `streamGenerateContent` returns `403 TOS violation`.
