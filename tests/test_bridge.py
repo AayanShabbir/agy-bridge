@@ -1,4 +1,5 @@
 """Offline tests for agy_bridge. No network, no real credentials."""
+import base64
 import copy
 from collections import OrderedDict
 import gzip
@@ -102,6 +103,77 @@ class OAuthClientTests(unittest.TestCase):
         # Import-without-files safety is covered by ConfigPathTests (fresh interpreter).
         self.assertTrue(callable(bridge.build_request))
         self.assertTrue(callable(bridge.map_messages))
+
+
+class KeychainTokenTests(unittest.TestCase):
+    """Keychain token source: decode is pure; `security` is never invoked."""
+
+    def setUp(self):
+        self._saved = bridge.TOKEN_FILE
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        bridge.TOKEN_FILE = self._saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _token_file(self, refresh_token):
+        path = os.path.join(self.tmp, "token.json")
+        with open(path, "w") as f:
+            json.dump({"token": {"refresh_token": refresh_token}}, f)
+        return path
+
+    def test_decode_go_keyring_payload_from_file(self):
+        payload = {"auth_method": "oauth", "unified": True,
+                   "token": {"access_token": "at-stub", "refresh_token": "rt-stub",
+                             "expiry": "2027-01-01T00:00:00Z"}}
+        path = os.path.join(self.tmp, "item.b64")
+        with open(path, "w") as f:
+            f.write("go-keyring-base64:" + base64.b64encode(json.dumps(payload).encode()).decode())
+        with open(path) as f:
+            raw = f.read()
+        self.assertEqual(bridge._refresh_token_from_keyring(raw), "rt-stub")
+        self.assertTrue(bridge._keyring_token(raw)["unified"])
+
+    def test_decode_plain_json_payload(self):
+        self.assertEqual(bridge._refresh_token_from_keyring(json.dumps({"refresh_token": "rt-plain"})), "rt-plain")
+
+    def test_keychain_source_reads_item_and_skips_file_fallback(self):
+        bridge.TOKEN_FILE = self._token_file("rt-file")
+        item = "go-keyring-base64:" + base64.b64encode(
+            json.dumps({"token": {"refresh_token": "rt-keychain"}}).encode()).decode()
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_TOKEN_SOURCE": "keychain"}, clear=True), \
+             mock.patch.object(bridge.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=item)) as run:
+            self.assertEqual(bridge.load_refresh_token(), "rt-keychain")
+        run.assert_called_once()
+        self.assertEqual(run.call_args[0][0][:3], ["security", "find-generic-password", "-s"])
+
+    def test_keychain_source_absent_item_raises_clear_error(self):
+        bridge.TOKEN_FILE = self._token_file("rt-file")  # must not be consulted
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_TOKEN_SOURCE": "keychain"}, clear=True), \
+             mock.patch.object(bridge.subprocess, "run",
+                               return_value=mock.Mock(returncode=44, stdout="", stderr="item not found")):
+            with self.assertRaises(RuntimeError) as cm:
+                bridge.load_refresh_token()
+        self.assertIn("Keychain", str(cm.exception))
+        self.assertIn("antigravity-unified", str(cm.exception))
+
+    def test_token_file_wins_over_keychain(self):
+        path = self._token_file("rt-file")
+        bridge.TOKEN_FILE = path
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_TOKEN_SOURCE": "keychain",
+                                          "AGY_BRIDGE_TOKEN_FILE": path}, clear=True), \
+             mock.patch.object(bridge.subprocess, "run") as run:
+            self.assertEqual(bridge.load_refresh_token(), "rt-file")
+        run.assert_not_called()
+
+    def test_token_source_kind(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(bridge.token_source(), "file")
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_TOKEN_SOURCE": "keychain"}, clear=True):
+            self.assertEqual(bridge.token_source(), "keychain")
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_TOKEN_SOURCE": "keychain",
+                                          "AGY_BRIDGE_TOKEN_FILE": "/tmp/x"}, clear=True):
+            self.assertEqual(bridge.token_source(), "file")
 
 
 class RequestMappingTests(unittest.TestCase):
@@ -279,11 +351,13 @@ class HealthEndpointTests(unittest.TestCase):
         bridge._tok.update(self._saved[2])
 
     def test_health_reports_degraded_without_credentials(self):
-        with urllib.request.urlopen(self.base + "/health", timeout=10) as r:
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             urllib.request.urlopen(self.base + "/health", timeout=10) as r:
             body = json.load(r)
         self.assertEqual(r.status, 200)
         self.assertEqual(body["status"], "degraded")
         self.assertEqual(body["lane"], "agy-bridge")
+        self.assertEqual(body["token_source"], "file")
 
     def test_models_endpoint_lists_models(self):
         with urllib.request.urlopen(self.base + "/v1/models", timeout=10) as r:

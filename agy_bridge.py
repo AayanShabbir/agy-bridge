@@ -14,15 +14,17 @@ Request protocol (as observed against the CloudCode endpoint):
          "model":"gemini-3.8-flash-high","userAgent":"antigravity","requestType":"agent"}
 
 Auth: refresh token read from ~/.gemini/jetski-standalone-oauth-token (override with
-AGY_BRIDGE_TOKEN_FILE), refreshed against oauth2.googleapis.com using the OAuth client
-JSON at $AGY_BRIDGE_HOME/oauth_client.json (chmod 600; you supply it, see README.md).
+AGY_BRIDGE_TOKEN_FILE), or, when AGY_BRIDGE_TOKEN_SOURCE=keychain, from the macOS
+Keychain item service 'gemini' / account 'antigravity-unified'. Refreshed against
+oauth2.googleapis.com using the OAuth client JSON at $AGY_BRIDGE_HOME/oauth_client.json
+(chmod 600; you supply it, see README.md).
 
 Serves: GET /health, GET /v1/models, POST /v1/chat/completions (stream + non-stream)
 OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thought>
 prefix only when asked (AGY_BRIDGE_THOUGHTS=1), otherwise skipped.
 """
 from collections import OrderedDict
-import atexit, gzip, hashlib, hmac, http.client, io, ipaddress, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import atexit, base64, gzip, hashlib, hmac, http.client, io, ipaddress, json, os, re, socket, sqlite3, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import identity
@@ -328,9 +330,61 @@ def _refresh_token_from(path):
     except Exception:
         return ""
 
+
+KEYCHAIN_SERVICE = "gemini"
+KEYCHAIN_ACCOUNT = "antigravity-unified"
+
+
+def _keyring_token(raw):
+    """Parse a keychain value ('go-keyring-base64:' JSON or plain JSON) into a dict."""
+    raw = (raw or "").strip()
+    if raw.startswith("go-keyring-base64:"):
+        raw = base64.b64decode(raw[len("go-keyring-base64:"):]).decode("utf-8", "replace")
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else {}
+
+
+def _refresh_token_from_keyring(raw):
+    data = _keyring_token(raw)
+    tok = data.get("token") if isinstance(data.get("token"), dict) else {}
+    return tok.get("refresh_token") or data.get("refresh_token") or ""
+
+
+def _keychain_refresh_token():
+    """Read the app's unified refresh token from the macOS Keychain."""
+    try:
+        out = subprocess.run(
+            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except Exception as e:
+        raise RuntimeError(f"Keychain read failed ({e}); set AGY_BRIDGE_TOKEN_FILE instead") from None
+    if out.returncode != 0:
+        raise RuntimeError(
+            f"No Keychain item for service '{KEYCHAIN_SERVICE}', account '{KEYCHAIN_ACCOUNT}' "
+            "(sign in to the Antigravity app, or set AGY_BRIDGE_TOKEN_FILE)")
+    rt = _refresh_token_from_keyring(out.stdout)
+    if not rt:
+        raise RuntimeError(f"Keychain item '{KEYCHAIN_ACCOUNT}' has no refresh_token")
+    return rt
+
+
+def token_source():
+    """Reported source: 'keychain' only when opted in and no token file pins one."""
+    if os.environ.get("AGY_BRIDGE_TOKEN_FILE"):
+        return "file"
+    return "keychain" if (os.environ.get("AGY_BRIDGE_TOKEN_SOURCE") or "").strip().lower() == "keychain" else "file"
+
+
 def load_refresh_token():
     global _TOKEN_SOURCE
     explicit = os.environ.get("AGY_BRIDGE_TOKEN_FILE")
+    if not explicit and token_source() == "keychain":
+        rt = _keychain_refresh_token()
+        if _TOKEN_SOURCE != "keychain":
+            logerr("token source: keychain (antigravity-unified)")
+        _TOKEN_SOURCE = "keychain"
+        return rt
     candidates = [TOKEN_FILE] if explicit else [
         TOKEN_FILE,
         os.path.join(HOME, ".gemini", "gemini-credentials.json"),
@@ -1233,7 +1287,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get("AGY_BRIDGE_PROJECT", "").strip():
                 project = os.environ["AGY_BRIDGE_PROJECT"].strip()
                 project_source = "env"
-            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "identity": {"ua": UA, "project": project, "project_source": project_source}})
+            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "token_source": token_source(), "identity": {"ua": UA, "project": project, "project_source": project_source}})
         elif self.path == "/v1/models":
             with _MODELS_LOCK:
                 models = list(MODELS)

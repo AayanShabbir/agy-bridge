@@ -68,6 +68,27 @@ archives contain the runnable modules.
    The bridge will not start a token refresh without this file. It fails with a clear
    error message.
 
+2b. **Choose the token source.** By default the bridge reads refresh tokens from
+   the `~/.gemini` files listed in step 3. To use the Antigravity app's own
+   unified identity instead, sign in to the app and set:
+
+   ```sh
+   AGY_BRIDGE_TOKEN_SOURCE=keychain
+   ```
+
+   The bridge then reads the macOS Keychain generic password with service `gemini`
+   and account `antigravity-unified` (`security find-generic-password -s gemini -a
+   antigravity-unified -w`) and uses that refresh token only; the `~/.gemini` file
+   fallbacks are not consulted. `AGY_BRIDGE_TOKEN_FILE` still takes precedence over
+   both.
+
+   The app's unified refresh token only refreshes with the app's own `884…` OAuth
+   client. Supply that client id and secret yourself in `oauth_client.json` (the file
+   is gitignored; never commit it). The secret is embedded in the app binary and is
+   deliberately not part of this repo. Generation on an account under
+   Terms-of-Service enforcement still returns `403`, which is account-level and not
+   an OAuth-client failure (see `docs/AGY_CLIENT_RE_FINDINGS.md` §3).
+
 3. **Refresh token.** By default the bridge reads
    `~/.gemini/jetski-standalone-oauth-token`, then
    `~/.gemini/gemini-credentials.json`, then any `*.json` file in
@@ -94,13 +115,15 @@ archives contain the runnable modules.
 | --- | --- | --- |
 | `AGY_BRIDGE_HOME` | `~/.config/agy-bridge` | Directory for `oauth_client.json`, the token cache, the signature store, logs, and dumps. |
 | `AGY_BRIDGE_PORT` | `8794` | Localhost port to listen on. |
-| `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Pin one refresh-token file; when set, no account fallback. |
+| `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Pin one refresh-token file; when set, no account fallback and it outranks `AGY_BRIDGE_TOKEN_SOURCE`. |
+| `AGY_BRIDGE_TOKEN_SOURCE` | `file` | `keychain` reads the app's unified refresh token from the macOS Keychain (`gemini` / `antigravity-unified`) and skips the `~/.gemini` fallbacks. |
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
 | `AGY_BRIDGE_HTTP` | `1.1` | Upstream HTTP mode: `1.1`, `h2` (httpx HTTP/2 parity), or `auto` (h2 then 1.1 fallback). |
 | `AGY_BRIDGE_QUOTA_HEADER` | `0` | `1` sends `X-Goog-User-Project` for an owned project. Off by default; it can 403 with `SERVICE_DISABLED`. |
 | `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
 | `AGY_BRIDGE_APP_VERSION` | `2.40.0` | Version used in the default `User-Agent`. |
 | `AGY_BRIDGE_BUILD` | `5902526466359296` | Build suffix used in the default `User-Agent`. |
+| `AGY_BRIDGE_EXTRA_HEADERS` | unset | JSON object of app header name to value for the runtime-only headers (`X-Aicode-Account-Track`, `x-goog-sherlog-Link`, `X-Goog-Ext-525006001-bin`, `X-Vertex-AI-*`, `goog-originating-*`, `X-Jetski-*`). Malformed JSON is ignored with one log line; `Authorization` is dropped. |
 | `AGY_BRIDGE_API_KEY` | unset | When set (or `api_key` exists in `AGY_BRIDGE_HOME`), require `Authorization: Bearer <key>` on completions. |
 
 Diagnostic dumps are off unless you create the file `DUMPS_ON` inside

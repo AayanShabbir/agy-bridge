@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 import tempfile
 import time
 
@@ -14,6 +15,27 @@ DEFAULT_APP_VERSION = "2.40.0"
 DEFAULT_BUILD = "5902526466359296"
 FALLBACK_UA = "antigravity/cli/1.4.0 (aidev_client; os_type=darwin; arch=arm64)"
 _B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+# Runtime-computed app headers. Values are only sent when the operator supplies
+# them in AGY_BRIDGE_EXTRA_HEADERS; nothing here is guessed.
+EXTRA_HEADERS = (
+    "X-Aicode-Account-Track",
+    "x-goog-sherlog-Link",
+    "X-Goog-Ext-525006001-bin",
+    "X-Vertex-AI-LLM-Shared-Request-Type",
+    "X-Vertex-AI-Labels",
+    "goog-originating-logical-product-id",
+    "goog-originating-service-id",
+    "X-Jetski-Via-Remote-Control",
+    "X-Jetski-Remote-Control-Transport",
+    "X-Jetski-Remote-Control-User-Agent",
+)
+
+
+def app_version(env=None):
+    """The app version used in the UA, also reported as x-host-ide-version."""
+    env = os.environ if env is None else env
+    return (env.get("AGY_BRIDGE_APP_VERSION") or DEFAULT_APP_VERSION).strip()
 
 
 def user_agent(env=None):
@@ -35,18 +57,46 @@ def request_id():
     return "req_vrtx_" + "".join(secrets.choice(_B62) for _ in range(24))
 
 
+def trace_id():
+    # App-shaped trace id: '0x' + 16 hex chars (language_server.log 'Trace: 0x...').
+    return "0x" + os.urandom(8).hex()
+
+
+def _extra_headers(env):
+    """Parse AGY_BRIDGE_EXTRA_HEADERS: a JSON object of app header name -> value."""
+    raw = (env.get("AGY_BRIDGE_EXTRA_HEADERS") or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        print("AGY_BRIDGE_EXTRA_HEADERS ignored: not valid JSON", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print("AGY_BRIDGE_EXTRA_HEADERS ignored: not a JSON object", file=sys.stderr)
+        return {}
+    # Allowlist only: the map supplies values for the app's runtime headers, it
+    # cannot inject Authorization or anything else.
+    return {k: str(v) for k, v in data.items() if k in EXTRA_HEADERS}
+
+
 def prompt_id(prompt_text):
     raw = (prompt_text or "").encode("utf-8", "ignore")
     return "p-" + hashlib.sha256(raw).hexdigest()[:24]
 
 
-def headers(access_token, project, req_id=None, prompt=None, trajectory=None, ua=None):
+def headers(access_token, project, req_id=None, prompt=None, trajectory=None, ua=None,
+            browser_enabled="true", env=None):
     """Build the upstream header set. Unknown values are omitted, not guessed."""
+    env = os.environ if env is None else env
     h = {
         "Authorization": f"Bearer {access_token}",
-        "User-Agent": ua or user_agent(),
+        "User-Agent": ua or user_agent(env),
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
+        "X-Cloudaicompanion-Trace-Id": trace_id(),
+        "x-host-ide-version": app_version(env),
+        "x-host-browser-enabled": browser_enabled,
     }
     if req_id:
         h["X-Aicode-Request-Id"] = str(req_id)
@@ -54,10 +104,11 @@ def headers(access_token, project, req_id=None, prompt=None, trajectory=None, ua
         h["X-Aicode-Prompt-Id"] = prompt_id(prompt)
     if trajectory:
         h["X-Aicode-Trajectory-Id"] = str(trajectory)
+    h.update(_extra_headers(env))
     # Opt-in only: live testing showed body-only project works and this header can
     # trigger SERVICE_DISABLED. Enable with AGY_BRIDGE_QUOTA_HEADER=1.
     if (project and project != "aicode-consumers"
-            and os.environ.get("AGY_BRIDGE_QUOTA_HEADER", "").strip().lower() in ("1", "true", "yes", "on")):
+            and env.get("AGY_BRIDGE_QUOTA_HEADER", "").strip().lower() in ("1", "true", "yes", "on")):
         h["X-Goog-User-Project"] = str(project)
     return h
 

@@ -2,7 +2,7 @@
 
 **Status:** current as of 2026-12-11, after bridge commit `68109fa`.
 
-> **Update 2026-12-12 (wire-parity branch):** `identity.headers()` now sends `X-Goog-User-Project` when the project is owned (never `aicode-consumers`); `request_id()` emits `req_vrtx_<24 base62>`; `build_request()` accepts a `continuationToken`; an optional `httpx` HTTP/2 transport exists (`AGY_BRIDGE_HTTP=h2|auto`, default `1.1`). Still residual: OAuth client secret, verified TLS/JA3, runtime-only header values, full continuation resume. See `docs/AGY_CLIENT_RE_FINDINGS.md`.
+> **Update 2026-12-12 (wire-parity branch):** `identity.headers()` now sends `X-Goog-User-Project` when the project is owned (never `aicode-consumers`); `request_id()` emits `req_vrtx_<24 base62>`; `build_request()` accepts a `continuationToken`; an optional `httpx` HTTP/2 transport exists (`AGY_BRIDGE_HTTP=h2|auto`, default `1.1`); `headers()` emits `X-Cloudaicompanion-Trace-Id`, `x-host-ide-version`, `x-host-browser-enabled`, and the remaining app header names from `AGY_BRIDGE_EXTRA_HEADERS`; `AGY_BRIDGE_TOKEN_SOURCE=keychain` reads the app's unified token from the macOS Keychain, and the `884…` client + app secret is verified to refresh it. Still residual: the secret is operator-supplied and not in this repo, verified TLS/JA3, runtime-only header values unless supplied, full continuation resume. See `docs/AGY_CLIENT_RE_FINDINGS.md`.
 **Scope:** how the official Antigravity desktop client sends model requests, and how the current direct `agy-bridge` repo differs at each layer.
 **Relationship to earlier report:** this document supersedes §8 of `~/Documents/Antigravity_Endpoint_Auth_Report.md` for the *current* bridge. That section described the bridge before the app-shaped identity work and before the owned-project fix; it is retained as history.
 
@@ -35,16 +35,16 @@ They differ on the part that identifies and authenticates the caller:
 |---|---|---|
 | Runtime | Electron shell + Go `language_server` | standalone Python HTTP server |
 | Login | Google OAuth code + PKCE + loopback callback | no login; refresh-token grant |
-| OAuth client | official app client (`884…` unified, `107…` personal) | user-supplied client file (currently a `107…` client) |
-| Token storage | macOS Keychain, keyring-first | plaintext `token_cache.json` + refresh-token file |
+| OAuth client | official app client (`884…` unified, `107…` personal) | user-supplied client file (any client you hold) |
+| Token storage | macOS Keychain, keyring-first | optional Keychain read (`AGY_BRIDGE_TOKEN_SOURCE=keychain`) or plaintext refresh-token file + `token_cache.json` |
 | HTTP stack | Go client, HTTP/2 | Python `http.client`, HTTP/1.1 |
-| Identity headers | full `X-Aicode-*` / trace family | subset: request, prompt, trajectory |
+| Identity headers | full `X-Aicode-*` / trace family | request, prompt, trajectory, trace id, host ide/browser; the rest only from `AGY_BRIDGE_EXTRA_HEADERS` |
 | Quota project | dynamic, `loadCodeAssist`-driven | `AGY_BRIDGE_PROJECT` env override, else cached/`aicode-consumers` |
 | Body | native `GenerateContentRequest` | OpenAI → Gemini translation |
 | Local API | CSRF-gated loopback HTTP/gRPC | OpenAI-compatible loopback HTTP + optional bearer key |
 | Streaming | SSE → internal steps, continuation-capable | SSE → OpenAI chunks, no continuation resume |
 
-The bridge is a **transport and response-format emulation**, not a complete client emulation. The current app-shaped identity closes the most obvious User-Agent/header gap; it does not close the OAuth-client, transport-fingerprint, body-schema, project-selection, or behavioral gaps.
+The bridge is a **transport and response-format emulation**, not a complete client emulation. The app-shaped identity plus the opt-in Keychain token source can now reproduce the app's OAuth client identity and token lineage when the operator supplies the app's `884…` client secret (verified: that pair refreshes the unified token; see §3.5). Transport fingerprint, body schema, project selection, and behavioral gaps remain.
 
 ---
 
@@ -95,7 +95,7 @@ The Electron layer creates the window, the loopback host bridge, and the child p
 
 `[CODE]` Token storage is a `compositeTokenStorage`: keyring primary, file fallback, and mirroring when the keyring is unavailable or times out. Refresh uses `golang.org/x/oauth2`; the refreshed token is written back through `UpdateStoredToken`.
 
-`[CODE]` The client secret is embedded in the desktop binary (`GOCSPX-…`, redacted here). That is normal for a Google “installed application” client; the secret is not sent on model requests. It is used only at the token endpoint during code exchange or refresh.
+`[CODE]` The client secret is embedded in the desktop binary (prefix and value withheld here). That is normal for a Google “installed application” client; the secret is not sent on model requests. It is used only at the token endpoint during code exchange or refresh.
 
 ### 1.3 Endpoint inventory
 
@@ -271,9 +271,10 @@ These are not model access tokens. Confusing them with the OAuth token is a comm
 `[BRIDGE]` The bridge never performs an interactive login. It reads an existing refresh token from:
 
 1. `AGY_BRIDGE_TOKEN_FILE`, if set;
-2. otherwise `~/.gemini/jetski-standalone-oauth-token`;
-3. otherwise `~/.gemini/gemini-credentials.json`;
-4. otherwise the first `~/.gemini/accounts/*.json` with a refresh token.
+2. otherwise, when `AGY_BRIDGE_TOKEN_SOURCE=keychain`, the macOS Keychain item `gemini` / `antigravity-unified` and nothing else;
+3. otherwise `~/.gemini/jetski-standalone-oauth-token`;
+4. otherwise `~/.gemini/gemini-credentials.json`;
+5. otherwise the first `~/.gemini/accounts/*.json` with a refresh token.
 
 It loads `$AGY_BRIDGE_HOME/oauth_client.json` (`client_id`, `client_secret`) and performs a standard refresh-token grant:
 
@@ -360,12 +361,15 @@ Authorization: Bearer <access_token>
 User-Agent: antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=5902526466359296)
 Content-Type: application/json
 Accept: application/json, text/event-stream
-X-Aicode-Request-Id: req-...
+X-Aicode-Request-Id: req_vrtx_...
 X-Aicode-Prompt-Id: p-...
 X-Aicode-Trajectory-Id: sess-...
+X-Cloudaicompanion-Trace-Id: 0x0123456789abcdef
+x-host-ide-version: 2.40.0
+x-host-browser-enabled: true
 ```
 
-It does **not** send `X-Aicode-Account-Track`, `X-Goog-User-Project`, `X-Cloudaicompanion-Trace-Id`, `X-Goog-Sherlog-Link`, `X-Goog-Ext-525006001-bin`, or the Jetski remote-control headers.
+It does **not** derive `X-Aicode-Account-Track`, `x-goog-sherlog-Link`, `X-Goog-Ext-525006001-bin`, the `X-Vertex-AI-*` / `goog-originating-*` attribution headers, or the Jetski remote-control trio. Those names are sent only with values supplied in `AGY_BRIDGE_EXTRA_HEADERS`.
 
 ### 2.6 Response mapping
 
@@ -440,10 +444,10 @@ It does **not** send `X-Aicode-Account-Track`, `X-Goog-User-Project`, `X-Cloudai
 
 ### 3.5 What is different in depth
 
-1. **OAuth client identity.** The app uses the official unified client `884…` for the keychain token; the bridge uses a user-supplied `107…` client. A server checking `azp`/`aud` against the claimed client sees a different client family.
-2. **Token acquisition.** The app performs an interactive PKCE flow and stores the token in Keychain. The bridge performs a refresh-token grant and stores a plaintext access-token cache. The upstream sees a bearer token in both cases, but the token’s provenance and refresh path differ.
+1. **OAuth client identity.** The app uses the official unified client `884…` for the keychain token. The bridge can now do the same: `AGY_BRIDGE_TOKEN_SOURCE=keychain` reads that token, and the operator's `oauth_client.json` can hold the `884…` client id and secret. **Verified 2026-12-12:** the `884…` client id plus the secret embedded in the app binary refreshes the app's unified refresh token at `https://oauth2.googleapis.com/token` with `grant_type=refresh_token`; the response carries `access_token` and `expires_in: 3599` and **no new `refresh_token`**, so the stored refresh token is not rotated or consumed. The other two embedded secrets return `401 invalid_client` and the personal `107…` client returns `unauthorized_client` against that token, so only the `884…` pair works. The secret value is withheld from this repo; nothing here embeds it.
+2. **Token acquisition.** The app performs an interactive PKCE flow and stores the token in Keychain. The bridge never logs in: it either reads the app's Keychain item read-only (opt-in) or a plaintext refresh-token file, then performs a refresh-token grant. The upstream sees a bearer token in both cases; the bridge still caches the access token in `token_cache.json`. On the tested account, generation after a successful refresh still returns `403` Terms-of-Service violation. That is account-level enforcement, not a client-identity failure.
 3. **Transport.** The app is a Go HTTP/2 client. The bridge is Python `http.client` HTTP/1.1. TLS version/cipher selection, ALPN, header order, and connection reuse differ. This is not visible in the JSON body, but it is visible at the connection layer.
-4. **Header completeness.** The bridge sends only three `X-Aicode-*` headers. The app has account-track, trace, sherlog, extension, and remote-control headers in its binary. The bridge does not send them.
+4. **Header completeness.** The bridge sends request, prompt, trajectory, `X-Cloudaicompanion-Trace-Id`, `x-host-ide-version`, and `x-host-browser-enabled`. The app also has account-track, sherlog, extension, and remote-control headers; those are emitted only when the operator supplies them in `AGY_BRIDGE_EXTRA_HEADERS`.
 5. **Project semantics.** The app’s `loadCodeAssist` reports `aicode-consumers` for the consumer tier, but the app’s actual quota attribution is tier/routing-dependent. The bridge’s env project `veta-507321` is a user-owned project that returns 200 body-only; it is not the value the app’s `loadCodeAssist` returns.
 6. **Body schema.** The app sends native `contents` / `systemInstruction` / `tools` / `generationConfig` fields. The bridge translates OpenAI messages and always injects a `thinkingConfig`; it does not reproduce the app’s full harness fields (`labels`, `safetySettings`, `cachedContent`, `sessionResumption`, etc.).
 7. **Startup call graph.** The app calls `loadCodeAssist` and `fetchAvailableModels` at startup and uses `jetski-webchannel` for remote control. The bridge with `AGY_BRIDGE_PROJECT` set calls only `fetchAvailableModels`; it never calls `loadCodeAssist` and never uses Jetski.

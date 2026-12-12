@@ -1,4 +1,7 @@
 """Offline tests for the wire-identity helpers. No network, no credentials."""
+import contextlib
+import io
+import json
 import os
 import sys
 import tempfile
@@ -25,7 +28,7 @@ class IdentityTests(unittest.TestCase):
         self.assertNotEqual(identity.prompt_id("hello"), identity.prompt_id("bye"))
 
     def test_headers_carry_identity(self):
-        h = identity.headers("tok", "proj", "req-1", "hello", "sess-1")
+        h = identity.headers("tok", "proj", "req-1", "hello", "sess-1", env={})
         self.assertEqual(h["Authorization"], "Bearer tok")
         self.assertEqual(h["X-Aicode-Request-Id"], "req-1")
         self.assertEqual(h["X-Aicode-Prompt-Id"], identity.prompt_id("hello"))
@@ -33,7 +36,57 @@ class IdentityTests(unittest.TestCase):
         self.assertNotIn("X-Goog-User-Project", h)
         self.assertIn("text/event-stream", h["Accept"])
         self.assertNotIn("X-Aicode-Account-Track", h)
-        self.assertNotIn("X-Cloudaicompanion-Trace-Id", h)
+
+    def test_headers_carry_derivable_app_headers(self):
+        h = identity.headers("tok", "", env={})
+        self.assertRegex(h["X-Cloudaicompanion-Trace-Id"], r"^0x[0-9a-f]{16}$")
+        self.assertEqual(h["x-host-ide-version"], identity.DEFAULT_APP_VERSION)
+        self.assertEqual(h["x-host-browser-enabled"], "true")
+
+    def test_ide_version_header_follows_ua_version(self):
+        h = identity.headers("tok", "", env={"AGY_BRIDGE_APP_VERSION": "9.9.9"})
+        self.assertEqual(h["x-host-ide-version"], "9.9.9")
+        self.assertIn("9.9.9", h["User-Agent"])
+
+    def test_browser_enabled_can_be_overridden(self):
+        self.assertEqual(identity.headers("tok", "", browser_enabled="false")["x-host-browser-enabled"], "false")
+
+    def test_trace_id_shape_and_freshness(self):
+        a, b = identity.trace_id(), identity.trace_id()
+        self.assertRegex(a, r"^0x[0-9a-f]{16}$")
+        self.assertNotEqual(a, b)
+
+    def test_extra_headers_from_env_map(self):
+        extra = {name: f"v-{i}" for i, name in enumerate(identity.EXTRA_HEADERS)}
+        h = identity.headers("tok", "", env={"AGY_BRIDGE_EXTRA_HEADERS": json.dumps(extra)})
+        for name, value in extra.items():
+            self.assertEqual(h[name], value)
+
+    def test_extra_headers_absent_by_default(self):
+        h = identity.headers("tok", "", env={})
+        for name in identity.EXTRA_HEADERS:
+            self.assertNotIn(name, h)
+
+    def test_extra_headers_malformed_json_ignored_with_one_log_line(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            h = identity.headers("tok", "", env={"AGY_BRIDGE_EXTRA_HEADERS": "{not json"})
+        self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+        self.assertIn("AGY_BRIDGE_EXTRA_HEADERS", err.getvalue())
+        for name in identity.EXTRA_HEADERS:
+            self.assertNotIn(name, h)
+
+    def test_extra_headers_non_object_ignored(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            h = identity.headers("tok", "", env={"AGY_BRIDGE_EXTRA_HEADERS": "[]"})
+        self.assertNotIn("X-Aicode-Account-Track", h)
+
+    def test_extra_headers_authorization_is_dropped(self):
+        h = identity.headers("tok", "", env={
+            "AGY_BRIDGE_EXTRA_HEADERS": json.dumps({"Authorization": "Bearer leaked",
+                                                    "X-Aicode-Account-Track": "track-1"})})
+        self.assertEqual(h["Authorization"], "Bearer tok")
+        self.assertEqual(h["X-Aicode-Account-Track"], "track-1")
 
     def test_request_id_app_shaped(self):
         rid = identity.request_id()
