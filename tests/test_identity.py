@@ -1,5 +1,7 @@
 """Offline tests for the wire-identity helpers. No network, no credentials."""
 import contextlib
+import base64
+import hashlib
 import io
 import json
 import os
@@ -24,18 +26,25 @@ class IdentityTests(unittest.TestCase):
         self.assertIn("darwin", ua)
 
     def test_prompt_id_is_stable_and_distinct(self):
-        self.assertEqual(identity.prompt_id("hello"), identity.prompt_id("hello"))
-        self.assertNotEqual(identity.prompt_id("hello"), identity.prompt_id("bye"))
+        self.assertEqual(identity.prompt_id("t1", "e1"), identity.prompt_id("t1", "e1"))
+        self.assertNotEqual(identity.prompt_id("t1", "e1"), identity.prompt_id("t2", "e1"))
+
+    def test_prompt_id_shape_and_execution_sensitivity(self):
+        pid = identity.prompt_id("traj", "exec-1")
+        self.assertRegex(pid, r"^[0-9a-f]{32}$")
+        self.assertEqual(pid, hashlib.sha256(
+            b"antigravity/baic/prompt_id/v1traj/exec-1").hexdigest()[:32])
+        self.assertNotEqual(pid, identity.prompt_id("traj", "exec-2"))
 
     def test_headers_carry_identity(self):
-        h = identity.headers("tok", "proj", "req-1", "hello", "sess-1", env={})
+        h = identity.headers("tok", "proj", "req-1", "pid-1", "sess-1", env={})
         self.assertEqual(h["Authorization"], "Bearer tok")
         self.assertEqual(h["X-Aicode-Request-Id"], "req-1")
-        self.assertEqual(h["X-Aicode-Prompt-Id"], identity.prompt_id("hello"))
+        self.assertEqual(h["X-Aicode-Prompt-Id"], "pid-1")
         self.assertEqual(h["X-Aicode-Trajectory-Id"], "sess-1")
         self.assertNotIn("X-Goog-User-Project", h)
         self.assertIn("text/event-stream", h["Accept"])
-        self.assertNotIn("X-Aicode-Account-Track", h)
+        self.assertEqual(h["X-Aicode-Account-Track"], "consumer")
 
     def test_headers_carry_derivable_app_headers(self):
         h = identity.headers("tok", "", env={})
@@ -63,14 +72,15 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(h[name], value)
 
     def test_extra_headers_absent_by_default(self):
-        h = identity.headers("tok", "", env={})
+        h = identity.headers("tok", "", env={"AGY_BRIDGE_ACCOUNT_TRACK": ""})
         for name in identity.EXTRA_HEADERS:
             self.assertNotIn(name, h)
 
     def test_extra_headers_malformed_json_ignored_with_one_log_line(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            h = identity.headers("tok", "", env={"AGY_BRIDGE_EXTRA_HEADERS": "{not json"})
+            h = identity.headers("tok", "", env={"AGY_BRIDGE_ACCOUNT_TRACK": "",
+                                                 "AGY_BRIDGE_EXTRA_HEADERS": "{not json"})
         self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
         self.assertIn("AGY_BRIDGE_EXTRA_HEADERS", err.getvalue())
         for name in identity.EXTRA_HEADERS:
@@ -78,7 +88,8 @@ class IdentityTests(unittest.TestCase):
 
     def test_extra_headers_non_object_ignored(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            h = identity.headers("tok", "", env={"AGY_BRIDGE_EXTRA_HEADERS": "[]"})
+            h = identity.headers("tok", "", env={"AGY_BRIDGE_ACCOUNT_TRACK": "",
+                                                 "AGY_BRIDGE_EXTRA_HEADERS": "[]"})
         self.assertNotIn("X-Aicode-Account-Track", h)
 
     def test_extra_headers_authorization_is_dropped(self):
@@ -88,10 +99,54 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(h["Authorization"], "Bearer tok")
         self.assertEqual(h["X-Aicode-Account-Track"], "track-1")
 
-    def test_request_id_app_shaped(self):
-        rid = identity.request_id()
-        self.assertTrue(rid.startswith("req_vrtx_"), rid)
-        self.assertEqual(len(rid), len("req_vrtx_") + 24)
+    def test_request_id_is_conversation_slash_uuid(self):
+        rid = identity.request_id("conv-1")
+        conv, _, uuid_part = rid.partition("/")
+        self.assertEqual(conv, "conv-1")
+        self.assertRegex(uuid_part, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertNotIn("req_vrtx_", rid)
+        self.assertNotEqual(rid, identity.request_id("conv-1"))
+
+    def test_account_track_default_and_override(self):
+        self.assertEqual(identity.account_track({}), "consumer")
+        self.assertEqual(identity.headers("tok", "", env={})["X-Aicode-Account-Track"], "consumer")
+        self.assertEqual(identity.account_track({"AGY_BRIDGE_ACCOUNT_TRACK": "business"}), "business")
+        self.assertNotIn("X-Aicode-Account-Track", identity.headers("tok", "", env={"AGY_BRIDGE_ACCOUNT_TRACK": ""}))
+
+    def test_vertex_headers_off_by_default(self):
+        h = identity.headers("tok", "", env={})
+        self.assertNotIn("X-Vertex-AI-Labels", h)
+        self.assertNotIn("X-Goog-Ext-525006001-bin", h)
+        self.assertNotIn("X-Vertex-AI-LLM-Shared-Request-Type", h)
+
+    def test_vertex_labels_header_exact_json(self):
+        h = identity.headers("tok", "", env={"AGY_BRIDGE_VERTEX_HEADERS": "1"})
+        raw = h["X-Vertex-AI-Labels"]
+        self.assertNotIn("=", raw)
+        self.assertNotIn("+", raw)
+        self.assertNotIn("/", raw)
+        decoded = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode()
+        self.assertEqual(decoded, '{"client":"antigravity","goog-originating-logical-product-id":'
+                                  '"48c6cd67-05ce-4112-a170-ad8e0c7c136c","goog-originating-service-id":'
+                                  '"a153-a454-6272"}')
+
+    def test_ext_header_exact_bytes(self):
+        h = identity.headers("tok", "", env={"AGY_BRIDGE_VERTEX_HEADERS": "1"})
+        raw = base64.b64decode(h["X-Goog-Ext-525006001-bin"])
+        stream = b"antigravity.antigravity.env_prod.tier_paid"
+        self.assertEqual(raw, bytes([0x0A, len(stream)]) + stream)
+
+    def test_env_nonprod_changes_stream_id(self):
+        h = identity.headers("tok", "", env={"AGY_BRIDGE_VERTEX_HEADERS": "1",
+                                             "AGY_BRIDGE_ENV": "nonprod"})
+        raw = base64.b64decode(h["X-Goog-Ext-525006001-bin"])
+        self.assertIn(b".env_nonprod.tier_paid", raw)
+
+    def test_service_tier_header_only_for_flex_or_priority(self):
+        for value, expected in (("flex", "flex"), (" Priority ", "priority"), ("standard", None),
+                                ("unspecified", None), ("other", None), ("", None)):
+            h = identity.headers("tok", "", env={"AGY_BRIDGE_SERVICE_TIER": value})
+            self.assertEqual(h.get("X-Vertex-AI-LLM-Shared-Request-Type"), expected, value)
 
     def test_user_project_header_omitted_for_shared_project(self):
         self.assertNotIn("X-Goog-User-Project", identity.headers("tok", "aicode-consumers"))

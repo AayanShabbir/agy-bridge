@@ -851,7 +851,7 @@ def call_upstream(body_bytes, timeout=180, headers=None, meta=None):
         elif meta:
             hdrs = identity.headers(
                 at, meta.get("project"), meta.get("req_id"),
-                meta.get("prompt"), meta.get("trajectory"),
+                meta.get("prompt_id"), meta.get("trajectory"),
             )
         else:
             hdrs = {"User-Agent": UA, "Content-Type": "application/json"}
@@ -1161,8 +1161,21 @@ def _credit_types(env=None):
     return [t.strip() for t in raw.split(",") if t.strip()]
 
 
+def _conversation_id(params, messages):
+    """One conversation id per request: client session_id, else a digest of the first turn."""
+    sid = str((params or {}).get("session_id") or "")
+    if sid:
+        return sid
+    h = hashlib.sha256()
+    if messages:
+        h.update(json.dumps(messages[0], sort_keys=True).encode("utf-8", "ignore"))
+    if (params or {}).get("user"):
+        h.update(str(params["user"]).encode("utf-8", "ignore"))
+    return f"sess-{h.hexdigest()[:20]}"
+
+
 def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None,
-                  continuation_token=None, user_prompt_id=None, credit_types=None):
+                  continuation_token=None, user_prompt_id=None, credit_types=None, conversation_id=None):
     contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
     request = {"contents": contents}
     if system_parts:
@@ -1197,15 +1210,7 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
     elif isinstance(stop, list) and stop:
         gc["stopSequences"] = [x for x in stop if isinstance(x, str)][:5]
     request["generationConfig"] = gc
-    h = hashlib.sha256()
-    if system_parts:
-        h.update(system_parts[0].encode("utf-8", "ignore"))
-    if contents:
-        h.update(json.dumps(contents[0], sort_keys=True).encode("utf-8", "ignore"))
-    if params.get("user"):
-        h.update(str(params["user"]).encode("utf-8", "ignore"))
-    sid = str(params.get("session_id") or "")
-    request["sessionId"] = sid if sid else f"sess-{h.hexdigest()[:20]}"
+    request["sessionId"] = identity.session_id(conversation_id or _conversation_id(params, messages))
     if continuation_token:
         request["continuationToken"] = str(continuation_token)
     upstream_model = MODEL_ALIASES.get(model, model)
@@ -1254,17 +1259,6 @@ def _finish_reason(finish, tool_calls):
     if finish == "MAX_TOKENS":
         return "length"
     return "stop"
-
-def _prompt_text(messages):
-    for msg in reversed(messages or []):
-        if msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return "".join(p.get("text", "") for p in content if isinstance(p, dict))
-    return ""
 
 
 def _api_key():
@@ -1366,19 +1360,21 @@ class Handler(BaseHTTPRequestHandler):
             _STATS['last_ts'] = time.time()
             req_num = _STATS['requests']
         print(f"REQ {req_num} model={model} stream={stream}", flush=True)
-        rid = identity.request_id()
-        prompt = _prompt_text(body.get("messages"))
-        prompt_id = identity.prompt_id(prompt)  # same value identity.headers sends as X-Aicode-Prompt-Id
+        msgs = body.get("messages") or []
+        conv = _conversation_id(body, msgs)
+        rid = identity.request_id(conv)
+        # last_execution_id is unknown in the app; this turn's request uuid stands in.
+        prompt_id = identity.prompt_id(conv, rid.rsplit("/", 1)[1])
         try:
             project = get_project()
-            req = build_request(model, body.get("messages") or [], body.get("tools"),
+            req = build_request(model, msgs, body.get("tools"),
                                 body.get("tool_choice"), stream, rid, params=body, project=project,
-                                user_prompt_id=prompt_id)
+                                user_prompt_id=prompt_id, conversation_id=conv)
             meta = {
                 "project": project,
                 "req_id": rid,
-                "prompt": prompt,
-                "trajectory": req["request"].get("sessionId"),
+                "prompt_id": prompt_id,
+                "trajectory": conv,
             }
         except Exception as e:
             with _STATS_LOCK:
@@ -1413,7 +1409,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     req2 = build_request(model, body.get("messages") or [], body.get("tools"),
                                          body.get("tool_choice"), stream, rid, params=body,
-                                         project=project, user_prompt_id=prompt_id)
+                                         project=project, user_prompt_id=prompt_id,
+                                         conversation_id=conv)
                     _degrade_tool_parts(req2)
                     logerr("retrying with degraded tool parts (unsigned history)")
                     payload = json.dumps(req2, separators=(",", ":")).encode()

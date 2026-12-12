@@ -227,7 +227,7 @@ class RequestMappingTests(unittest.TestCase):
     def test_session_id_is_deterministic_when_absent(self):
         a = self.build()["request"]["sessionId"]
         b = self.build()["request"]["sessionId"]
-        self.assertTrue(a.startswith("sess-"))
+        self.assertTrue(a.isdigit(), a)
         self.assertEqual(a, b)
 
     def test_claude_alias_maps_model_and_sets_tool_ids(self):
@@ -1044,7 +1044,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
         a, b, c = sid("alice"), sid("alice"), sid("bob")
         self.assertEqual(a, b)
         self.assertNotEqual(a, c)
-        self.assertTrue(a.startswith("sess-"))
+        self.assertTrue(a.isdigit(), a)
         self.assertNotIn("alice", a)
 
     def test_sse_keepalive_emitted_during_hidden_thinking_without_corrupting_chunks(self):
@@ -1434,13 +1434,13 @@ class DirectIdentityTests(unittest.TestCase):
         with mock.patch.object(bridge, "get_access_token", return_value="t"), \
              mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream):
             self.assertEqual(
-                bridge.call_upstream(b"{}", meta={"project": "p", "req_id": "r", "prompt": "hi", "trajectory": "s"}),
+                bridge.call_upstream(b"{}", meta={"project": "p", "req_id": "r", "prompt_id": "pid", "trajectory": "s"}),
                 "ok",
             )
         self.assertNotIn("X-Goog-User-Project", seen)
         self.assertEqual(seen["X-Aicode-Request-Id"], "r")
         self.assertEqual(seen["X-Aicode-Trajectory-Id"], "s")
-        self.assertIn("X-Aicode-Prompt-Id", seen)
+        self.assertEqual(seen["X-Aicode-Prompt-Id"], "pid")
 
     def test_429_retries_with_retry_after(self):
         calls = []
@@ -1590,12 +1590,20 @@ class WireParityTests(unittest.TestCase):
         self.assertNotIn("continuationToken", req["request"])
 
     def test_user_prompt_id_equals_header_prompt_id(self):
-        prompt = "hi"
-        pid = bridge.identity.prompt_id(prompt)
+        conv = "sess-abc"
+        pid = bridge.identity.prompt_id(conv, "exec-1")
         req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
-                                   "req_vrtx_z", user_prompt_id=pid)
+                                   "req_vrtx_z", user_prompt_id=pid, conversation_id=conv)
         self.assertEqual(req["userPromptId"], pid)
-        self.assertEqual(bridge.identity.headers("t", "p", prompt=prompt)["X-Aicode-Prompt-Id"], req["userPromptId"])
+        self.assertEqual(bridge.identity.headers("t", "p", prompt_id_value=pid)["X-Aicode-Prompt-Id"], pid)
+
+    def test_session_id_is_fnv_of_conversation_and_differs_from_trajectory(self):
+        conv = "sess-trajectory-1"
+        req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
+                                   "req_vrtx_s", conversation_id=conv)
+        self.assertEqual(req["request"]["sessionId"], bridge.identity.session_id(conv))
+        self.assertTrue(req["request"]["sessionId"].isdigit())
+        self.assertNotEqual(req["request"]["sessionId"], conv)
 
     def test_user_prompt_id_absent_when_not_supplied(self):
         req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,

@@ -14,7 +14,7 @@ Evidence labels: `[OBS]` observed live or executed; `[CODE]` read from app binar
 
 ### 1.1 Bridge (exact, dumped from the running code)
 
-`[OBS]` Produced by calling `build_request()` + `identity.headers()` on `main`:
+`[OBS]` Produced by calling `build_request()` + `identity.headers()` on `main` before the identifier fix. Current shapes: `X-Aicode-Request-Id` = `<convID>/<uuid4>`, `X-Aicode-Prompt-Id` = 32 lowercase hex, `X-Aicode-Trajectory-Id` = the conversation id verbatim, body `sessionId` = decimal FNV-1a-64 of that id, plus `X-Aicode-Account-Track: consumer`.
 
 ```http
 POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1
@@ -92,16 +92,16 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 4 | HTTP version | HTTP/2 (Go client, ALPN h2) | HTTP/2 when `httpx[http2]` is installed (`AGY_BRIDGE_HTTP` now defaults to `auto`); falls back to HTTP/1.1 otherwise | **closer by default, not parity** | partly; httpx h2 closes ALPN and version, header order still differs |
 | 5 | TLS stack / fingerprint | Go `crypto/tls` (the app is built with `boringcrypto`, which swaps primitives only, so the ClientHello is Go's) `[OBS]` | OpenSSL via Python `ssl` or httpx `[OBS]` | **different: Go vs OpenSSL** | fingerprint is measurable, matching it is not reachable on this stack |
 | 6 | User-Agent | `antigravity/hub/2.40.0 (…)` | same string | **identical, punctuation inferred** | — |
-| 7 | `X-Aicode-Request-Id` | `req_vrtx_<24 alnum>` | `req_vrtx_<24 base62>` | **format identical, alphabet differs** | near-zero value |
-| 8 | `X-Aicode-Prompt-Id` | unknown generator | `p-` + sha256(prompt)[:24] | **guessed format** | needs capture |
-| 9 | `X-Aicode-Trajectory-Id` | unknown generator | `sess-` + hex | **guessed format** | needs capture |
+| 7 | `X-Aicode-Request-Id` | `<convID>/<uuid4>` (`ccpa.ComputeRequestID` branch 1); `req_vrtx_*` is a server response id | `<convID>/<uuid4>` | **format matches the app's branch** | — |
+| 8 | `X-Aicode-Prompt-Id` | `hex(sha256("antigravity/baic/prompt_id/v1"+trajectory+"/"+lastExecutionId)[:16])`, 32 hex | same formula; `lastExecutionId` is this turn's request uuid (the app's field is unknown) | **derivation implemented, execution-id input unverified** | only a live capture settles the exec id |
+| 9 | `X-Aicode-Trajectory-Id` | raw `trajectory_id` metadata | the per-request conversation id, verbatim | **shape matches; value source differs** | conversation id generation is ours |
 | 10 | Trace id | `0x` + 16 hex | `0x` + 16 hex random | **format identical, value unrelated** | value only from capture |
-| 11 | `X-Aicode-Account-Track` | present, runtime value | absent unless `AGY_BRIDGE_EXTRA_HEADERS` | **missing by default** | need real value |
+| 11 | `X-Aicode-Account-Track` | present, `consumer` (or `business` when scope ∈ {`gcp`,`adc`}) | `consumer` by default; `AGY_BRIDGE_ACCOUNT_TRACK` overrides, empty drops it | **matches** | — |
 | 12 | `X-Goog-User-Project` | present `[CODE]`, may be omitted per call `[INF]` | env-gated, off by default | **missing by default** | yes, opt-in exists |
 | 13 | `x-goog-sherlog-Link` | present | absent unless supplied | **missing** | need format |
-| 14 | `X-Goog-Ext-525006001-bin` | present (protobuf/binary ext) | absent unless supplied | **missing** | need value |
-| 15 | `X-Vertex-AI-LLM-Shared-Request-Type`, `X-Vertex-AI-Labels` | present | absent unless supplied | **missing** | need values |
-| 16 | `goog-originating-logical-product-id`, `goog-originating-service-id` | unclear (see note below) | absent unless supplied | **missing** | need values |
+| 14 | `X-Goog-Ext-525006001-bin` | present (protobuf/binary ext) | byte-exact value behind `AGY_BRIDGE_VERTEX_HEADERS=1` | **reproducible, opt-in** (app's emit gate unresolved) | — |
+| 15 | `X-Vertex-AI-LLM-Shared-Request-Type`, `X-Vertex-AI-Labels` | present | labels byte-exact behind `AGY_BRIDGE_VERTEX_HEADERS=1`; tier sent only for `flex`/`priority` via `AGY_BRIDGE_SERVICE_TIER` | **reproducible, opt-in** (emit gates unresolved) | — |
+| 16 | `goog-originating-logical-product-id`, `goog-originating-service-id` | map entries inside `X-Vertex-AI-Labels`, not standalone headers | inside the same header value | **matches the proven form** | — |
 | 17 | `x-host-ide-version` | `2.40.0` | `2.40.0` | **identical** | — |
 | 18 | `x-host-browser-enabled` | present (`true`?) | `true` | **likely identical** | — |
 | 19 | Jetski trio | remote-control mode only | absent unless supplied | **correctly absent** | — |
@@ -110,7 +110,7 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 22 | `userPromptId` wrapper field | present `[CODE]` | now emitted, equal to the `X-Aicode-Prompt-Id` value `[CODE]` | **added** (equality `[INF]`) | — |
 | 23 | `enabledCreditTypes` wrapper field | present, e.g. `GOOGLE_ONE_AI` `[CODE]` | now emitted from `AGY_BRIDGE_CREDIT_TYPES` (comma-separated), omitted when unset | **added**, opt-in | operator supplies the value |
 | 24 | `userAgent` wrapper field | `[UNK]` value | `"antigravity"` | **unverified** | needs capture |
-| 25 | `sessionId` format | `[UNK]` | `sess-<24 hex>` | **unverified** | needs capture |
+| 25 | `sessionId` format | decimal `FNV-1a-64` of the conversation id | decimal `FNV-1a-64` of the conversation id | **algorithm matches, hashed input unverified** | capture confirms the input |
 | 26 | `thinkingConfig` | `[CODE]` field exists; levels set by model tier | always injected, `includeThoughts: true`, level from model suffix | **probably close, values unverified** | partial |
 | 27 | `labels`, `safetySettings`, `cachedContent`, `sessionResumption` | present in schema | never sent | **missing optional fields** | low priority |
 | 28 | `continuationToken` | used for mid-stream resume | accepted in `build_request`, not driven | **partially implemented** | yes, engine work |
@@ -119,7 +119,7 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 31 | Volume / cadence | one interactive session | thread-per-request, unbounded | **different** | policy, not code |
 | 32 | Local API | CSRF-gated gRPC/Connect on loopback | OpenAI HTTP + static bearer | **different trust boundary** | n/a |
 
-Note on rows 11–16: the two `goog-originating-*` names were located as **entries inside the `X-Vertex-AI-Labels` map**, not proven standalone request headers, and the sherlog name appears in response/debug paths (`printDebugInfo`, `(*ResponseStream).receiveLocked`, `httpErrorFromResponse`). Both are therefore "name present in the binary, request-side use unproven" (`[CODE]` for the name, `[UNK]` for the actual request header). See `docs/re/header-values.md`.
+Note on rows 11–16: the two `goog-originating-*` names are **entries inside the `X-Vertex-AI-Labels` map**, not standalone request headers (row 16 now reflects that), and the sherlog name appears in response/debug paths (`printDebugInfo`, `(*ResponseStream).receiveLocked`, `httpErrorFromResponse`). The labels and ext header values are byte-reproducible but the app gates their emission on an unresolved enum (`26`) and an unresolved interface predicate, so the bridge sends them only with `AGY_BRIDGE_VERTEX_HEADERS=1`. See `docs/re/header-values-2.md`.
 
 ---
 
