@@ -1058,7 +1058,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
             finally:
                 conn.close()
 
-        lines = [ln for ln in out_buf.getvalue().splitlines() if " completion " in ln]
+        lines = _wait_for_log(out_buf, " completion ", 1)
         self.assertEqual(len(lines), 1, out_buf.getvalue())
         self.assertRegex(
             lines[0],
@@ -1087,7 +1087,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
             finally:
                 conn.close()
 
-        lines2 = [ln for ln in out_buf2.getvalue().splitlines() if " completion " in ln]
+        lines2 = _wait_for_log(out_buf2, " completion ", 1)
         self.assertEqual(len(lines2), 1, out_buf2.getvalue())
         self.assertRegex(
             lines2[0],
@@ -1115,7 +1115,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
             finally:
                 conn.close()
 
-        lines3 = [ln for ln in out_buf3.getvalue().splitlines() if " completion " in ln]
+        lines3 = _wait_for_log(out_buf3, " completion ", 1)
         self.assertEqual(len(lines3), 1, out_buf3.getvalue())
         self.assertRegex(
             lines3[0],
@@ -1171,7 +1171,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-            lines = [ln for ln in out_buf.getvalue().splitlines() if "client_disconnect" in ln]
+            lines = _wait_for_log(out_buf, "client_disconnect", 1)
             self.assertEqual(len(lines), 1, out_buf.getvalue())
             self.assertRegex(
                 lines[0],
@@ -1578,6 +1578,17 @@ class WireParityTests(unittest.TestCase):
             frames = list(bridge.stream_frames_with_resume(first, b'{"request":{}}', {}))
         self.assertTrue(any("_agy_stream_error" in f for f in frames))
         m.assert_not_called()
+
+
+def _wait_for_log(buf, needle, want=1, timeout=2.0):
+    """Wait for the handler thread to flush its log line into a patched stdout."""
+    import time as _t
+    end = _t.time() + timeout
+    while True:
+        lines = [ln for ln in buf.getvalue().splitlines() if needle in ln]
+        if len(lines) >= want or _t.time() >= end:
+            return lines
+        _t.sleep(0.02)
 
 
 if __name__ == "__main__":
