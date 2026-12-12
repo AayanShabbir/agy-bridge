@@ -6,13 +6,14 @@ request/trajectory correlation ids that the Antigravity client sends.
 import hashlib
 import json
 import os
+import secrets
 import tempfile
 import time
-import uuid
 
 DEFAULT_APP_VERSION = "2.40.0"
 DEFAULT_BUILD = "5902526466359296"
 FALLBACK_UA = "antigravity/cli/1.4.0 (aidev_client; os_type=darwin; arch=arm64)"
+_B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
 def user_agent(env=None):
@@ -30,7 +31,8 @@ def user_agent(env=None):
 
 
 def request_id():
-    return "req-" + uuid.uuid4().hex
+    # App-shaped request id: req_vrtx_ + 24 base62 chars (see docs/AGY_CLIENT_RE_FINDINGS.md).
+    return "req_vrtx_" + "".join(secrets.choice(_B62) for _ in range(24))
 
 
 def prompt_id(prompt_text):
@@ -52,6 +54,9 @@ def headers(access_token, project, req_id=None, prompt=None, trajectory=None, ua
         h["X-Aicode-Prompt-Id"] = prompt_id(prompt)
     if trajectory:
         h["X-Aicode-Trajectory-Id"] = str(trajectory)
+    # Quota header only for an owned project; aicode-consumers 403s (README).
+    if project and project != "aicode-consumers":
+        h["X-Goog-User-Project"] = str(project)
     return h
 
 

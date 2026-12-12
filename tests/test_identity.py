@@ -30,10 +30,19 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(h["X-Aicode-Request-Id"], "req-1")
         self.assertEqual(h["X-Aicode-Prompt-Id"], identity.prompt_id("hello"))
         self.assertEqual(h["X-Aicode-Trajectory-Id"], "sess-1")
-        self.assertNotIn("X-Goog-User-Project", h)
+        self.assertEqual(h["X-Goog-User-Project"], "proj")
         self.assertIn("text/event-stream", h["Accept"])
         self.assertNotIn("X-Aicode-Account-Track", h)
         self.assertNotIn("X-Cloudaicompanion-Trace-Id", h)
+
+    def test_request_id_app_shaped(self):
+        rid = identity.request_id()
+        self.assertTrue(rid.startswith("req_vrtx_"), rid)
+        self.assertEqual(len(rid), len("req_vrtx_") + 24)
+
+    def test_user_project_header_omitted_for_shared_project(self):
+        self.assertNotIn("X-Goog-User-Project", identity.headers("tok", "aicode-consumers"))
+        self.assertNotIn("X-Goog-User-Project", identity.headers("tok", ""))
 
     def test_headers_omit_unknown_values(self):
         h = identity.headers("tok", "", "", None, None)

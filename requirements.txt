@@ -1,0 +1,4 @@
+# Optional HTTP/2 parity for the upstream CloudCode transport.
+# Only needed when AGY_BRIDGE_HTTP=h2 or auto; the default HTTP/1.1 path is stdlib-only.
+httpx[http2]==0.28.1
+h2==4.3.0

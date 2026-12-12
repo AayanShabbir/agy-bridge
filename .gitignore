@@ -22,6 +22,7 @@ token*.json
 logs/
 dumps/
 captures/
+capture/
 bridge.err.log
 DUMPS_ON
 
