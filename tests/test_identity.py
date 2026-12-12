@@ -37,16 +37,23 @@ class IdentityTests(unittest.TestCase):
         self.assertNotEqual(pid, identity.prompt_id("traj", "exec-2"))
 
     def test_default_header_set_is_exactly_the_app_set(self):
-        # docs/re/ccpa-headers.md §1: six fixed names, plus the two conditionals.
-        h = identity.headers("tok", "proj", env={})
+        # docs/re/ccpa-header-map.md §1/§3: five fixed names, the quota project,
+        # and the request_id the app injects from the request's own id.
+        h = identity.headers("tok", "proj", "conv-1/req-1", env={})
         self.assertEqual(sorted(h), sorted([
-            "Authorization", "User-Agent", "Content-Type",
+            "Authorization", "User-Agent", "Content-Type", "request_id",
             "X-Aicode-Account-Track", "X-Goog-User-Project",
         ]))
         self.assertEqual(h["Authorization"], "Bearer tok")
         self.assertEqual(h["Content-Type"], "application/json")
         self.assertEqual(h["X-Aicode-Account-Track"], "consumer")
         self.assertEqual(h["X-Goog-User-Project"], "proj")
+        self.assertEqual(h["request_id"], "conv-1/req-1")
+
+    def test_request_id_header_is_omitted_without_an_id(self):
+        for no_id in ("", None):
+            h = identity.headers("tok", "proj", no_id, env={})
+            self.assertNotIn("request_id", h)
 
     def test_body_ids_are_not_emitted_as_headers(self):
         h = identity.headers("tok", "proj", "req-1", "pid-1", "sess-1", env={})

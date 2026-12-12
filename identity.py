@@ -170,8 +170,9 @@ def _quota_header_enabled(env):
 def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory=None, ua=None, env=None):
     """Build the upstream header set: the fixed names the app writes on the CCPA path.
 
-    req_id, prompt_id_value and trajectory stay accepted for the body-building
-    call sites; they are deliberately not emitted as headers.
+    req_id becomes the `request_id` header, the one snake_case key the app injects
+    from the request's own id. prompt_id_value and trajectory are body-only inputs
+    kept for the body-building call sites.
     """
     env = os.environ if env is None else env
     h = {
@@ -179,6 +180,10 @@ def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory
         "User-Agent": ua or user_agent(env),
         "Content-Type": "application/json",
     }
+    if req_id:
+        # Same string as the body requestId by construction. Guarded like the app's
+        # `cbz x6` at 0x102ed6dfc: omitted when the id is empty.
+        h["request_id"] = req_id
     if prompt_id_value is not None:
         # BAIC leg only (AGY_BRIDGE_BAIC); a consumer Gemini turn sends neither
         # the header nor the body userPromptId.
