@@ -27,7 +27,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import identity
 from agy_tool_schema import (
-    SCHEMA_KEEP as _SCHEMA_KEEP,
     claude_safe_schema as _claude_safe_schema,
     clean_cc_tools as _clean_cc_tools,
     clean_schema as _clean_schema,
@@ -46,16 +45,15 @@ PORT = int(os.environ.get("AGY_BRIDGE_PORT", "8794"))
 CONFIG_DIR = _config_dir()
 OAUTH_FILE = os.path.join(CONFIG_DIR, "oauth_client.json")
 TOKEN_CACHE = os.path.join(CONFIG_DIR, "token_cache.json")
-TOKEN_FILE = os.environ.get("AGY_BRIDGE_TOKEN_FILE") or os.path.join(HOME, ".gemini", "jetski-standalone-oauth-token")
+TOKEN_FILE = os.path.expanduser(os.environ.get("AGY_BRIDGE_TOKEN_FILE") or os.path.join(HOME, ".gemini", "jetski-standalone-oauth-token"))
 HOST = "daily-cloudcode-pa.googleapis.com"
-URL = f"https://{HOST}/v1internal:streamGenerateContent?alt=sse"
 PROJECT = "aicode-consumers"
 UA = identity.user_agent()
 PROJECT_CACHE = os.path.join(CONFIG_DIR, "load_code_assist.json")
 _PROJECT_CACHE = {}
 _PROJECT_LOCK = threading.Lock()
 # Fallback only, used if the live catalog fetch fails. Advertised catalog is
-# restricted to Gemini 3.8 Flash, Claude Sonnet 5.5, Gemini 4 Argon, Hydrogen and Neon.
+# restricted to Gemini 3.8 Flash, Claude Sonnet/Opus 5.5, Gemini 4 Argon, Hydrogen and Neon.
 STATIC_MODELS = ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
                  "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
                  "gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered-xhigh", "gemini-4-hydrogen-sonar",
@@ -86,6 +84,8 @@ def get_project(refresh=False):
         with _PROJECT_LOCK:
             _PROJECT_CACHE.update(cached)
         return cached["project"]
+    if not refresh:
+        return PROJECT  # background _project_loop refreshes; never block a completion
     try:
         data = _cloud_post(
             "/v1internal:loadCodeAssist",
@@ -109,6 +109,14 @@ def get_project(refresh=False):
         return PROJECT
 
 
+def _project_loop():
+    while True:
+        get_project(refresh=True)
+        with _PROJECT_LOCK:
+            delay = 60 if _PROJECT_CACHE.get("source") == "fallback" else 3600
+        time.sleep(delay)
+
+
 def fetch_upstream_models():
     """Model IDs AGY currently serves (fetchAvailableModels), image-only models excluded."""
     project = get_project()
@@ -120,11 +128,11 @@ def fetch_upstream_models():
     )
     ids = {m for m in (data.get("models") or {})
            if "image" not in m and not m.startswith(("chat_", "tab_"))}
+    if len(ids) < 3:
+        raise RuntimeError(f"catalog too small ({len(ids)} ids)")
     ids |= set(MODEL_ALIASES)  # alias names clients already use stay listed
     ids |= set(STATIC_MODELS)
     ids = sorted(m for m in ids if catalog_id_allowed(m))
-    if len(ids) < 3:
-        raise RuntimeError(f"catalog too small ({len(ids)} ids)")
     return ids
 
 def refresh_models():
@@ -299,38 +307,36 @@ def _sig_touch_mem(tc_id, sig):
 
 _tok = {"access_token": None, "expires": 0}
 
-TOKEN_CANDIDATES = [
-    TOKEN_FILE,
-    os.path.join(HOME, ".gemini", "gemini-credentials.json"),
-]
+def _refresh_token_from(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        tok = data.get("token") if isinstance(data, dict) else None
+        rt = tok.get("refresh_token") if isinstance(tok, dict) else None
+        return rt or (data.get("refresh_token") if isinstance(data, dict) else "") or ""
+    except Exception:
+        return ""
 
 def load_refresh_token():
-    for p in TOKEN_CANDIDATES:
+    explicit = os.environ.get("AGY_BRIDGE_TOKEN_FILE")
+    candidates = [TOKEN_FILE] if explicit else [
+        TOKEN_FILE,
+        os.path.join(HOME, ".gemini", "gemini-credentials.json"),
+    ]
+    for p in candidates:
         if os.path.exists(p):
-            try:
-                with open(p) as f:
-                    data = json.load(f)
-                rt = data.get("token", {}).get("refresh_token") if isinstance(data.get("token"), dict) else None
-                if not rt:
-                    rt = data.get("refresh_token")
-                if rt:
-                    return rt
-            except Exception:
-                continue
+            rt = _refresh_token_from(p)
+            if rt:
+                return rt
+    if explicit:
+        raise RuntimeError(f"AGY_BRIDGE_TOKEN_FILE has no refresh_token: {TOKEN_FILE}")
     accounts_dir = os.path.join(HOME, ".gemini", "accounts")
     if os.path.isdir(accounts_dir):
         for fname in sorted(os.listdir(accounts_dir)):
             if fname.endswith(".json"):
-                try:
-                    with open(os.path.join(accounts_dir, fname)) as f:
-                        data = json.load(f)
-                    rt = data.get("token", {}).get("refresh_token") if isinstance(data.get("token"), dict) else None
-                    if not rt:
-                        rt = data.get("refresh_token")
-                    if rt:
-                        return rt
-                except Exception:
-                    continue
+                rt = _refresh_token_from(os.path.join(accounts_dir, fname))
+                if rt:
+                    return rt
     raise RuntimeError("No valid Google OAuth refresh token found in ~/.gemini/")
 
 def load_oauth_client():
@@ -1021,6 +1027,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": {"message": "not found"}})
             return
         if not _authorized(self):
+            self.close_connection = True
             self._json(401, {"error": {"message": "unauthorized"}})
             return
         try:
@@ -1028,6 +1035,9 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception as e:
             self._json(400, {"error": {"message": f"bad json: {e}"}})
+            return
+        if not isinstance(body, dict):
+            self._json(400, {"error": {"message": "body must be a JSON object"}})
             return
         model = body.get("model", "gemini-4-hydrogen-high")
         stream = bool(body.get("stream"))
@@ -1079,7 +1089,7 @@ class Handler(BaseHTTPRequestHandler):
             if e.code == 400 and "thought_signature" in err:
                 try:
                     req2 = build_request(model, body.get("messages") or [], body.get("tools"),
-                                         body.get("tool_choice"), stream, rid + "-degraded", params=body,
+                                         body.get("tool_choice"), stream, rid, params=body,
                                          project=project)
                     _degrade_tool_parts(req2)
                     logerr("retrying with degraded tool parts (unsigned history)")
@@ -1263,6 +1273,7 @@ if __name__ == "__main__":
     os.makedirs(os.path.dirname(TOKEN_CACHE), exist_ok=True)
     print(f"agy-bridge on :{PORT} thoughts={THINKING}", flush=True)
     srv = ThreadingHTTPServerAll(("127.0.0.1", PORT), Handler)
+    threading.Thread(target=_project_loop, daemon=True).start()
     threading.Thread(target=refresh_models, daemon=True).start()
     threading.Thread(target=_models_loop, daemon=True).start()
     threading.Thread(target=sig_prune, daemon=True).start()

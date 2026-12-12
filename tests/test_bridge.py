@@ -58,11 +58,11 @@ class ConfigPathTests(unittest.TestCase):
 
     def test_token_file_env_override(self):
         env = dict(os.environ, AGY_BRIDGE_TOKEN_FILE="/tmp/agy-token-x")
-        code = "import agy_bridge as b; print(b.TOKEN_FILE); print(b.TOKEN_CANDIDATES[0])"
+        code = "import agy_bridge as b; print(b.TOKEN_FILE)"
         out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout.split(), ["/tmp/agy-token-x", "/tmp/agy-token-x"])
+        self.assertEqual(out.stdout.strip(), "/tmp/agy-token-x")
 
 
 class OAuthClientTests(unittest.TestCase):
@@ -1164,6 +1164,7 @@ class DirectIdentityTests(unittest.TestCase):
             project="proj-x",
         )
         self.assertEqual(req["project"], "proj-x")
+        self.assertEqual(req["requestId"], "rid")
 
     def test_load_code_assist_cached_once(self):
         saved = (bridge.PROJECT_CACHE, dict(bridge._PROJECT_CACHE))
@@ -1174,7 +1175,7 @@ class DirectIdentityTests(unittest.TestCase):
                 with mock.patch.object(
                     bridge, "_cloud_post", return_value={"cloudaicompanionProject": "proj-x"}
                 ) as post, mock.patch.object(bridge, "get_access_token", return_value="tok"):
-                    self.assertEqual(bridge.get_project(), "proj-x")
+                    self.assertEqual(bridge.get_project(refresh=True), "proj-x")
                     self.assertEqual(bridge.get_project(), "proj-x")
                     self.assertEqual(post.call_count, 1)
             finally:
@@ -1190,9 +1191,23 @@ class DirectIdentityTests(unittest.TestCase):
             try:
                 with mock.patch.object(bridge, "_cloud_post", return_value={}) as post, \
                      mock.patch.object(bridge, "get_access_token", return_value="tok"):
-                    bridge.get_project()
+                    bridge.get_project(refresh=True)
                 self.assertEqual(post.call_args[0][1], {})
                 self.assertNotIn("X-Goog-User-Project", post.call_args[1]["headers"])
+            finally:
+                bridge.PROJECT_CACHE = saved[0]
+                bridge._PROJECT_CACHE.clear()
+                bridge._PROJECT_CACHE.update(saved[1])
+
+    def test_get_project_hot_path_does_not_fetch(self):
+        saved = (bridge.PROJECT_CACHE, dict(bridge._PROJECT_CACHE))
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge.PROJECT_CACHE = os.path.join(tmp, "project.json")
+            bridge._PROJECT_CACHE.clear()
+            try:
+                with mock.patch.object(bridge, "_cloud_post") as post:
+                    self.assertEqual(bridge.get_project(), bridge.PROJECT)
+                    post.assert_not_called()
             finally:
                 bridge.PROJECT_CACHE = saved[0]
                 bridge._PROJECT_CACHE.clear()
@@ -1241,6 +1256,33 @@ class DirectIdentityTests(unittest.TestCase):
                 bridge._tok.update(saved[2])
         self.assertEqual(len(calls), 1)
         self.assertEqual(results, ["tok", "tok"])
+
+    def test_explicit_token_file_does_not_fall_back(self):
+        saved = bridge.TOKEN_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "token.json")
+            with open(path, "w") as f:
+                json.dump({"access_token": "not-a-refresh-token"}, f)
+            bridge.TOKEN_FILE = path
+            try:
+                with mock.patch.dict(os.environ, {"AGY_BRIDGE_TOKEN_FILE": path}, clear=False):
+                    with self.assertRaises(RuntimeError):
+                        bridge.load_refresh_token()
+            finally:
+                bridge.TOKEN_FILE = saved
+
+    def test_explicit_token_file_reads_token(self):
+        saved = bridge.TOKEN_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "token.json")
+            with open(path, "w") as f:
+                json.dump({"token": {"refresh_token": "rt"}}, f)
+            bridge.TOKEN_FILE = path
+            try:
+                with mock.patch.dict(os.environ, {"AGY_BRIDGE_TOKEN_FILE": path}, clear=False):
+                    self.assertEqual(bridge.load_refresh_token(), "rt")
+            finally:
+                bridge.TOKEN_FILE = saved
 
     def test_call_upstream_uses_identity_meta(self):
         seen = {}
@@ -1331,6 +1373,32 @@ class DirectIdentityTests(unittest.TestCase):
                 os.environ["AGY_BRIDGE_API_KEY"] = old
             srv.shutdown()
             srv.server_close()
+
+    def test_chat_rejects_non_object_json(self):
+        srv = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), bridge.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        raw = b"[]"
+        try:
+            with mock.patch.object(bridge, "_api_key", return_value=""):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("POST", "/v1/chat/completions", body=raw,
+                             headers={"Content-Type": "application/json",
+                                      "Content-Length": str(len(raw))})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 400)
+                self.assertIn("JSON object", json.loads(resp.read())["error"]["message"])
+                conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_fetch_upstream_models_rejects_tiny_catalog(self):
+        with mock.patch.object(bridge, "get_project", return_value="p"), \
+             mock.patch.object(bridge, "get_access_token", return_value="t"), \
+             mock.patch.object(bridge, "_cloud_post", return_value={"models": {"only-one": {}}}):
+            with self.assertRaises(RuntimeError):
+                bridge.fetch_upstream_models()
 
 
 if __name__ == "__main__":

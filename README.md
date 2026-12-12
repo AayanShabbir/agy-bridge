@@ -67,10 +67,11 @@ archives contain the runnable modules.
    The bridge will not start a token refresh without this file. It fails with a clear
    error message.
 
-3. **Refresh token.** The bridge reads a refresh token from
-   `~/.gemini/jetski-standalone-oauth-token` by default. It also checks
-   `~/.gemini/gemini-credentials.json` and any `*.json` file in `~/.gemini/accounts/`.
-   Set `AGY_BRIDGE_TOKEN_FILE` to point at a different file.
+3. **Refresh token.** By default the bridge reads
+   `~/.gemini/jetski-standalone-oauth-token`, then
+   `~/.gemini/gemini-credentials.json`, then any `*.json` file in
+   `~/.gemini/accounts/`. Set `AGY_BRIDGE_TOKEN_FILE` to pin one file; when it is
+   set, the bridge uses only that file and fails rather than silently switching accounts.
 
 4. **Run the bridge.**
 
@@ -86,7 +87,7 @@ archives contain the runnable modules.
 | --- | --- | --- |
 | `AGY_BRIDGE_HOME` | `~/.config/agy-bridge` | Directory for `oauth_client.json`, the token cache, the signature store, logs, and dumps. |
 | `AGY_BRIDGE_PORT` | `8794` | Localhost port to listen on. |
-| `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Refresh-token file to read. |
+| `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Pin one refresh-token file; when set, no account fallback. |
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
 | `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
 | `AGY_BRIDGE_APP_VERSION` | `2.40.0` | Version used in the default `User-Agent`. |
