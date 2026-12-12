@@ -1223,8 +1223,8 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
     body = {"project": project or PROJECT, "requestId": request_id, "request": request,
             "model": upstream_model, "userAgent": "antigravity", "requestType": "agent"}
     if user_prompt_id:
-        # Inference, not a captured fact: the app appears to use one prompt id for both
-        # the X-Aicode-Prompt-Id header and this field, so the caller reuses that value.
+        # BAIC leg only: the app writes this field on the business_licensed_enterprise
+        # branch; the consumer CCPA path sends no prompt id at all.
         body["userPromptId"] = user_prompt_id
     types = credit_types if credit_types is not None else _credit_types()
     if types:
@@ -1369,8 +1369,12 @@ class Handler(BaseHTTPRequestHandler):
         msgs = body.get("messages") or []
         conv = _conversation_id(body, msgs)
         rid = identity.request_id(conv)
+        # The app sets X-Aicode-Prompt-Id and derives prompt_id only on the BAIC leg
+        # (model id business_licensed_enterprise); a consumer Gemini turn takes the
+        # default CCPA branch and sends neither the header nor userPromptId.
+        _baic = (os.environ.get("AGY_BRIDGE_BAIC") or "").strip().lower() in ("1", "true", "yes", "on")
         # last_execution_id is unknown in the app; this turn's request uuid stands in.
-        prompt_id = identity.prompt_id(conv, rid.rsplit("/", 1)[1])
+        prompt_id = identity.prompt_id(conv, rid.rsplit("/", 1)[1]) if _baic else None
         try:
             project = get_project()
             req = build_request(model, msgs, body.get("tools"),

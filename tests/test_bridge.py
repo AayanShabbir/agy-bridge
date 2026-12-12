@@ -981,6 +981,52 @@ class ChatCompletionBehaviorTests(unittest.TestCase):
         ]
         self.assertEqual(len(tool_deltas), 1)
 
+    def _capture_upstream(self, extra_env):
+        """POST one turn through the real handler and return its outbound headers/body."""
+        seen = {}
+
+        def fake_stream(path, body_bytes, headers=None, timeout=180):
+            seen["headers"] = dict(headers or {})
+            seen["body"] = json.loads(body_bytes)
+            return io.BytesIO(
+                b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},'
+                b'"finishReason":"STOP"}]}}\n\n'
+            )
+
+        env = {"AGY_BRIDGE_PROJECT": "proj-x"}
+        env.update(extra_env)
+        raw = json.dumps({"model": "gemini-4-hydrogen-high", "stream": False,
+                          "messages": [{"role": "user", "content": "hi"}]}).encode()
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(bridge, "get_access_token", return_value="tok"), \
+             mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request("POST", "/v1/chat/completions", body=raw,
+                             headers={"Content-Type": "application/json",
+                                      "Content-Length": str(len(raw))})
+                conn.getresponse().read()
+            finally:
+                conn.close()
+        return seen
+
+    def test_consumer_turn_omits_prompt_id_header_and_body_field(self):
+        seen = self._capture_upstream({"AGY_BRIDGE_BAIC": ""})
+        self.assertNotIn("X-Aicode-Prompt-Id", seen["headers"])
+        self.assertNotIn("userPromptId", seen["body"])
+
+    def test_baic_turn_sends_matching_prompt_id_header_and_body_field(self):
+        seen = self._capture_upstream({"AGY_BRIDGE_BAIC": "1"})
+        pid = seen["headers"]["X-Aicode-Prompt-Id"]
+        self.assertEqual(seen["body"]["userPromptId"], pid)
+        self.assertEqual(
+            pid,
+            bridge.identity.prompt_id(
+                seen["headers"]["X-Aicode-Trajectory-Id"],
+                seen["body"]["requestId"].rsplit("/", 1)[1],
+            ),
+        )
+
 
 class Phase2ReliabilityTests(unittest.TestCase):
     def setUp(self):

@@ -127,7 +127,8 @@ archives contain the runnable modules.
 | `AGY_BRIDGE_BUILD` | `5902526466359296` | Build suffix used in the default `User-Agent`. |
 | `AGY_BRIDGE_EXTRA_HEADERS` | unset | JSON object of app header name to value for the runtime-only headers (`X-Aicode-Account-Track`, `x-goog-sherlog-Link`, `X-Goog-Ext-525006001-bin`, `X-Vertex-AI-*`, `goog-originating-*`, `X-Jetski-*`). Malformed JSON is ignored with one log line; `Authorization` is dropped. |
 | `AGY_BRIDGE_ACCOUNT_TRACK` | `consumer` | Value for `X-Aicode-Account-Track`. The app sends `consumer` on the Hub path (`business` only when the auth scope is `gcp`/`adc`). Set empty to drop the header entirely. |
-| `AGY_BRIDGE_VERTEX_HEADERS` | `0` | `1` sends the Vertex-only `X-Vertex-AI-Labels` and `X-Goog-Ext-525006001-bin` headers, byte-exact to the app. Off by default: the app's emit gates for both are unresolved. |
+| `AGY_BRIDGE_VERTEX_HEADERS` | `0` | Vertex/Claude path only. `1` sends `X-Vertex-AI-Labels` (Anthropic-on-Vertex only) and `X-Goog-Ext-525006001-bin` headers, byte-exact to the app. Off by default: a Gemini turn must not carry them. |
+| `AGY_BRIDGE_BAIC` | `0` | `1` sends `X-Aicode-Prompt-Id` and the body `userPromptId`. The app does this only on the `business_licensed_enterprise` (BAIC) leg; a consumer Gemini turn uses the default CCPA path and sends neither. |
 | `AGY_BRIDGE_SERVICE_TIER` | unset | `flex` or `priority` sends `X-Vertex-AI-LLM-Shared-Request-Type` with that value; anything else (including `standard`) sends nothing. |
 | `AGY_BRIDGE_ENV` | `prod` | Selects the stream-id env segment in `X-Goog-Ext-525006001-bin`: `nonprod` uses `env_nonprod`, anything else `env_prod`. |
 | `AGY_BRIDGE_API_KEY` | unset | When set (or `api_key` exists in `AGY_BRIDGE_HOME`), require `Authorization: Bearer <key>` on completions. |

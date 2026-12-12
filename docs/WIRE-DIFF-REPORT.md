@@ -93,7 +93,7 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 5 | TLS stack / fingerprint | Go `crypto/tls` (the app is built with `boringcrypto`, which swaps primitives only, so the ClientHello is Go's) `[OBS]` | OpenSSL via Python `ssl` or httpx `[OBS]` | **different: Go vs OpenSSL** | fingerprint is measurable, matching it is not reachable on this stack |
 | 6 | User-Agent | `antigravity/hub/2.40.0 (…)` | same string | **identical, punctuation inferred** | — |
 | 7 | `X-Aicode-Request-Id` | `<convID>/<uuid4>` (`ccpa.ComputeRequestID` branch 1); `req_vrtx_*` is a server response id | `<convID>/<uuid4>` | **format matches the app's branch** | — |
-| 8 | `X-Aicode-Prompt-Id` | `hex(sha256("antigravity/baic/prompt_id/v1"+trajectory+"/"+lastExecutionId)[:16])`, 32 hex | same formula; `lastExecutionId` is this turn's request uuid (the app's field is unknown) | **derivation implemented, execution-id input unverified** | only a live capture settles the exec id |
+| 8 | `X-Aicode-Prompt-Id` | not sent by the app on this path; only the BAIC `business_licensed_enterprise` leg sets it (`docs/re/ids-and-body-2.md` §3) | not sent by default; `AGY_BRIDGE_BAIC=1` emits the same formula | **not sent by the app on this path; bridge gated off** | — |
 | 9 | `X-Aicode-Trajectory-Id` | raw `trajectory_id` metadata | the per-request conversation id, verbatim | **shape matches; value source differs** | conversation id generation is ours |
 | 10 | Trace id | `0x` + 16 hex | `0x` + 16 hex random | **format identical, value unrelated** | value only from capture |
 | 11 | `X-Aicode-Account-Track` | present, `consumer` (or `business` when scope ∈ {`gcp`,`adc`}) | `consumer` by default; `AGY_BRIDGE_ACCOUNT_TRACK` overrides, empty drops it | **matches** | — |
@@ -107,7 +107,7 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 19 | Jetski trio | remote-control mode only | absent unless supplied | **correctly absent** | — |
 | 20 | `project` | `loadCodeAssist` result / tier-driven | `veta-507321` (env) | **different value, same field** | by project choice |
 | 21 | `requestType` | `"agent"` `[INF]` | `"agent"` | **likely identical** | — |
-| 22 | `userPromptId` wrapper field | present `[CODE]` | now emitted, equal to the `X-Aicode-Prompt-Id` value `[CODE]` | **added** (equality `[INF]`) | — |
+| 22 | `userPromptId` wrapper field | not sent by the app on this path (`ToRequestPayload` never sets it; `docs/re/ids-and-body-2.md` §4) | not sent by default; `AGY_BRIDGE_BAIC=1` emits it equal to the prompt-id header | **not sent by the app on this path; bridge gated off** | — |
 | 23 | `enabledCreditTypes` wrapper field | present, e.g. `GOOGLE_ONE_AI` `[CODE]` | now emitted from `AGY_BRIDGE_CREDIT_TYPES` (comma-separated), omitted when unset | **added**, opt-in | operator supplies the value |
 | 24 | `userAgent` wrapper field | `[UNK]` value | `"antigravity"` | **unverified** | needs capture |
 | 25 | `sessionId` format | decimal `FNV-1a-64` of the conversation id | decimal `FNV-1a-64` of the conversation id | **algorithm matches, hashed input unverified** | capture confirms the input |
@@ -119,7 +119,13 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 31 | Volume / cadence | one interactive session | thread-per-request, unbounded | **different** | policy, not code |
 | 32 | Local API | CSRF-gated gRPC/Connect on loopback | OpenAI HTTP + static bearer | **different trust boundary** | n/a |
 
-Note on rows 11–16: the two `goog-originating-*` names are **entries inside the `X-Vertex-AI-Labels` map**, not standalone request headers (row 16 now reflects that), and the sherlog name appears in response/debug paths (`printDebugInfo`, `(*ResponseStream).receiveLocked`, `httpErrorFromResponse`). The labels and ext header values are byte-reproducible but the app gates their emission on an unresolved enum (`26`) and an unresolved interface predicate, so the bridge sends them only with `AGY_BRIDGE_VERTEX_HEADERS=1`. See `docs/re/header-values-2.md`.
+Note on rows 11–16: the two `goog-originating-*` names are **entries inside the `X-Vertex-AI-Labels` map**, not standalone request headers (row 16 now reflects that), and the sherlog name appears in response/debug paths (`printDebugInfo`, `(*ResponseStream).receiveLocked`, `httpErrorFromResponse`). See `docs/re/gates.md`: the labels header is emitted only for `APIProvider == 26` (Anthropic-on-Vertex) inside a Vertex leg, and the ext header only inside the Vertex metadata helper, so the bridge sends both only with `AGY_BRIDGE_VERTEX_HEADERS=1`, documented as the Vertex/Claude path.
+
+**Path map (`docs/re/gates.md`).** The app has three distinct request paths and the headers do not overlap:
+- **Consumer CCPA path** (a normal Gemini turn on `daily-cloudcode-pa`): `X-Aicode-Account-Track` via `setHeaders`, plus the common trace/request/trajectory ids. No prompt id, no Vertex headers.
+- **Vertex path** (`business_agent_platform_paygo` tier): `X-Aicode-Account-Track`, unconditional `X-Goog-Ext-525006001-bin`, and conditionally `X-Vertex-AI-Labels` (Anthropic-on-Vertex only, `APIProvider == 26`) and `X-Vertex-AI-LLM-Shared-Request-Type` (`flex`/`priority` **and** `IsBusinessPayGo`). A Gemini turn must not carry any of these.
+- **Remote-control path**: `X-Jetski-Via-Remote-Control` and `X-Jetski-Remote-Control-Transport` only; everything else is passthrough.
+`X-Goog-Sherlog-Link` is never written on any path (response-only read).
 
 ---
 
@@ -131,7 +137,7 @@ Ordered by how cheap the signal is to use:
 2. **`User-Agent`** — matches (row 6).
 3. **Header set completeness** — still distinguishable: the bridge omits `X-Aicode-Account-Track`, sherlog, extension, Vertex, originating-product, and (by default) `X-Goog-User-Project` (rows 11–16; for rows 13–16 the app's request-side use is itself unproven).
 4. **HTTP/2 + TLS fingerprint** — still distinguishable: HTTP/2 is now the default when httpx is installed, but the handshake is OpenSSL rather than Go `crypto/tls` and the h2 header order differs (rows 4–5).
-5. **Wrapper field set** — closer: `userPromptId` is now sent and `enabledCreditTypes` fills when the operator supplies it (rows 22–23).
+5. **Wrapper field set** — `userPromptId` is **not** sent on this path (row 22); `enabledCreditTypes` fills when the operator supplies it (row 23).
 6. **Identifier shapes** — partially distinguishable: prompt/trajectory ids have the wrong derivation even though they look plausible (rows 8–9).
 7. **Volume and retry behaviour** — distinguishable and the most likely enforcement signal in practice.
 
@@ -148,7 +154,7 @@ What remains unresolved after those reports: whether the app's Go 1.28-RC Client
 
 ## 5. What one packet capture would settle
 
-`userPromptId` is now emitted and equals the `X-Aicode-Prompt-Id` value; that equality is an inference from the app having one prompt id per turn, not a captured fact.
+`userPromptId` and `X-Aicode-Prompt-Id` are gated off by default (`AGY_BRIDGE_BAIC`); the app sets them only on the BAIC leg.
 
 Everything currently marked `[UNK]` or "needs value": the per-request header values for rows 11, 13–16; the exact body for rows 22–26; the prompt/trajectory id generators. The method already documented is a TLS-terminating proxy with a leaf cert plus `SSL_CERT_FILE` exported to the language server, and it leaves a root CA and live tokens behind unless cleaned.
 
