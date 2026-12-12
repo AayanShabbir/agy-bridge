@@ -1531,6 +1531,54 @@ class WireParityTests(unittest.TestCase):
              mock.patch.object(bridge, "_cloud_request", return_value=(object(), _Resp())):
             self.assertEqual(bridge._cloud_stream("/x", b"{}", {}).status, 200)
 
+    def test_frame_continuation_extracts_token(self):
+        self.assertEqual(bridge._frame_continuation({"response": {"continuationToken": "t1"}}), "t1")
+        self.assertEqual(bridge._frame_continuation({"continuationToken": "t2"}), "t2")
+        self.assertIsNone(bridge._frame_continuation({"response": {}}))
+
+    def test_with_continuation_sets_field(self):
+        out = bridge._with_continuation(b'{"request":{"x":1}}', "tok")
+        self.assertEqual(json.loads(out)["request"]["continuationToken"], "tok")
+
+    def _fake_resp(self, chunks):
+        class FakeResp:
+            def __init__(self, items):
+                self.items = list(items)
+            def read1(self, n):
+                if not self.items:
+                    return b""
+                item = self.items.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+        return FakeResp(chunks)
+
+    def _frame(self, text, tok=None, finish=None):
+        obj = {"response": {"candidates": [{"content": {"parts": [{"text": text}]}}]}}
+        if tok:
+            obj["response"]["continuationToken"] = tok
+        if finish:
+            obj["response"]["candidates"][0]["finishReason"] = finish
+        return b"data: " + json.dumps(obj).encode() + b"\n\n"
+
+    def test_stream_resumes_after_break(self):
+        first = self._fake_resp([self._frame("a", tok="tok1"), ConnectionResetError("boom")])
+        second = self._fake_resp([self._frame("b", finish="STOP")])
+        with mock.patch.object(bridge, "call_upstream", return_value=second) as m:
+            frames = list(bridge.stream_frames_with_resume(first, b'{"request":{}}', {}))
+        texts = [t for f in frames for t in bridge.extract_from_frame(f)[0]]
+        self.assertEqual("".join(texts), "ab")
+        self.assertFalse(any("_agy_stream_error" in f for f in frames))
+        m.assert_called_once()
+        self.assertEqual(json.loads(m.call_args[0][0])["request"]["continuationToken"], "tok1")
+
+    def test_stream_gives_up_without_token(self):
+        first = self._fake_resp([ConnectionResetError("boom")])
+        with mock.patch.object(bridge, "call_upstream") as m:
+            frames = list(bridge.stream_frames_with_resume(first, b'{"request":{}}', {}))
+        self.assertTrue(any("_agy_stream_error" in f for f in frames))
+        m.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
