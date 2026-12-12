@@ -28,7 +28,9 @@ class WireParityTests(unittest.TestCase):
 
     def test_request_id_header_matches_body_request_id(self):
         rec = wire_diff.capture("default", {})
-        self.assertEqual(rec["headers"]["request_id"], json.loads(rec["body"])["requestId"])
+        self.assertIn("Request_id", rec["headers"])
+        self.assertNotIn("request_id", rec["headers"])
+        self.assertEqual(rec["headers"]["Request_id"], json.loads(rec["body"])["requestId"])
 
 
 if __name__ == "__main__":

@@ -41,19 +41,25 @@ class IdentityTests(unittest.TestCase):
         # and the request_id the app injects from the request's own id.
         h = identity.headers("tok", "proj", "conv-1/req-1", env={})
         self.assertEqual(sorted(h), sorted([
-            "Authorization", "User-Agent", "Content-Type", "request_id",
+            "Authorization", "User-Agent", "Content-Type", "Request_id",
             "X-Aicode-Account-Track", "X-Goog-User-Project",
         ]))
         self.assertEqual(h["Authorization"], "Bearer tok")
         self.assertEqual(h["Content-Type"], "application/json")
         self.assertEqual(h["X-Aicode-Account-Track"], "consumer")
         self.assertEqual(h["X-Goog-User-Project"], "proj")
-        self.assertEqual(h["request_id"], "conv-1/req-1")
+        self.assertEqual(h["Request_id"], "conv-1/req-1")
 
     def test_request_id_header_is_omitted_without_an_id(self):
         for no_id in ("", None):
             h = identity.headers("tok", "proj", no_id, env={})
-            self.assertNotIn("request_id", h)
+            self.assertNotIn("Request_id", h)
+
+    def test_request_id_key_is_the_canonical_mime_form(self):
+        # Go writes Request_id on the 1.1 wire; a lowercase key would be a different name.
+        h = identity.headers("tok", "proj", "conv-1/req-1", env={})
+        self.assertIn("Request_id", h)
+        self.assertNotIn("request_id", h)
 
     def test_body_ids_are_not_emitted_as_headers(self):
         h = identity.headers("tok", "proj", "req-1", "pid-1", "sess-1", env={})

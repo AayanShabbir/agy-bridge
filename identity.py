@@ -170,9 +170,10 @@ def _quota_header_enabled(env):
 def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory=None, ua=None, env=None):
     """Build the upstream header set: the fixed names the app writes on the CCPA path.
 
-    req_id becomes the `request_id` header, the one snake_case key the app injects
-    from the request's own id. prompt_id_value and trajectory are body-only inputs
-    kept for the body-building call sites.
+    req_id becomes the `Request_id` header (Go canonicalises `request_id` that
+    way), the one snake_case name the app injects from the request's own id.
+    prompt_id_value and trajectory are body-only inputs kept for the
+    body-building call sites.
     """
     env = os.environ if env is None else env
     h = {
@@ -183,7 +184,7 @@ def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory
     if req_id:
         # Same string as the body requestId by construction. Guarded like the app's
         # `cbz x6` at 0x102ed6dfc: omitted when the id is empty.
-        h["request_id"] = req_id
+        h["Request_id"] = req_id
     if prompt_id_value is not None:
         # BAIC leg only (AGY_BRIDGE_BAIC); a consumer Gemini turn sends neither
         # the header nor the body userPromptId.

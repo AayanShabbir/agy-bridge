@@ -38,7 +38,7 @@ headers (7):
   Authorization: Bearer test-token
   Connection: keep-alive
   Content-Type: application/json
-  request_id: sess-fixture/983ac52f-53c3-4456-a3ab-67837b24e7de
+  Request_id: sess-fixture/c55b72c3-81e8-4844-bc45-37da9a5f3022
   User-Agent: antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=5902526466359296)
   X-Aicode-Account-Track: consumer
 body keys (6): model, project, request, requestId, requestType, userAgent
@@ -53,7 +53,7 @@ headers (8):
   Authorization: Bearer test-token
   Connection: keep-alive
   Content-Type: application/json
-  request_id: sess-fixture/3bf35870-6c7f-47df-aa54-31b92e46db43
+  Request_id: sess-fixture/337c4558-ef94-4521-b869-947ee7ee4e09
   User-Agent: antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=5902526466359296)
   X-Aicode-Account-Track: consumer
   X-Aicode-Prompt-Id: 2db21b67989ccc340fc049f253d33db9
@@ -69,7 +69,7 @@ headers (10):
   Authorization: Bearer test-token
   Connection: keep-alive
   Content-Type: application/json
-  request_id: sess-fixture/4062d773-dafe-4b7c-9a0f-706d1a625e6d
+  Request_id: sess-fixture/44782716-3b5c-498d-a529-b727fa7642ce
   User-Agent: antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=5902526466359296)
   X-Aicode-Account-Track: consumer
   X-Goog-Ext-525006001-bin: CiphbnRpZ3Jhdml0eS5hbnRpZ3Jhdml0eS5lbnZfcHJvZC50aWVyX3BhaWQ=
@@ -85,7 +85,7 @@ funnel: _go_stream  path: /v1internal:streamGenerateContent?alt=sse
 headers (5):
   Authorization: Bearer test-token
   Content-Type: application/json
-  request_id: sess-fixture/81abb53c-d54f-4ce5-9c97-b6ec5b3325e5
+  Request_id: sess-fixture/90a2cf51-8d72-44d5-abf7-471a979348b6
   User-Agent: antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=5902526466359296)
   X-Aicode-Account-Track: consumer
 body keys (6): model, project, request, requestId, requestType, userAgent
@@ -106,7 +106,7 @@ thinkingConfig keys (2): includeThoughts, thinkingLevel
 | `X-Goog-Request-Reason` | the request-reason string from the getter — *docs/re/ccpa-headers.md §0 (write 0x101d390d4)* | (absent) | UNVERIFIED | absent unless AGY_BRIDGE_REQUEST_REASON is set |
 | `Accept` | absent — *docs/re/ccpa-headers.md §2 (no Accept key in setHeaders, newPostRequest, ccpa.buildRequ...* | (absent) | EXACT | httpx may inject its own Accept default below this seam; see the behaviour rows |
 | `Accept-Encoding` | literal gzip, produced by net/http, not by an app Header.Set — *docs/re/ccpa-headers.md §3; docs/re/transport.md §5; docs/re/sidecar.md §1* | gzip | EXACT |  |
-| `request_id` | format <convID>/<uuid4> or the continuation form; the request's own id string, injected... — *docs/re/ccpa-header-map.md §1 (key literal @0x103a1e02b, mapassign_faststr 0x102ed6e20)...* | sess-fixture/c100c147-1f6d-4a46-88a0-58b7d17254b9 | EXACT | bridge sends the body requestId string as request_id; one id space, no separate value |
+| `request_id` | format <convID>/<uuid4> or the continuation form; the request's own id string, injected... — *docs/re/ccpa-header-map.md §1 (key literal @0x103a1e02b, mapassign_faststr 0x102ed6e20)...* | sess-fixture/257dad9d-f1c7-4cf9-a782-e763d3925455 | EXACT | bridge sends the body requestId string as request_id; one id space, no separate value |
 | `X-Aicode-Trajectory-Id` | absent on the consumer CCPA path — *docs/re/ccpa-headers.md §5 (writers 0x101d3f670, 0x101d3fb8c, 0x101d760c0; no CCPA refe...* | (absent) | EXACT |  |
 | `X-Aicode-Request-Id` | absent — *docs/re/ccpa-header-map.md §4(a) (read 0x1016576b8; BAIC writers only)* | (absent) | EXACT |  |
 | `X-Aicode-Prompt-Id` | absent on a consumer Gemini turn — *docs/re/ids-and-body-2.md §3 (router 0x101d32b60; writer 0x101d3f5c0); docs/re/ids-and-...* | (absent) | EXACT | AGY_BRIDGE_BAIC=1 adds it, mimicking the BAIC leg rather than the consumer turn |
@@ -126,7 +126,7 @@ thinkingConfig keys (2): includeThoughts, thinkingLevel
 | item | app rule + evidence | bridge value | verdict | note |
 |---|---|---|---|---|
 | `project` | the resolved GCP project id — *docs/re/ids-and-body-2.md §4 (wrapper field list: project, user_agent, model, request_i...* | aicode-consumers | VALUE_ONLY | bridge sends aicode-consumers unless AGY_BRIDGE_PROJECT resolves a project |
-| `requestId` | format <convID>/<uuid-v4> (or the continuation form) — *docs/re/ids-and-body.md §3 (ccpa.ComputeRequestID 0x101655d10, call 0x101d32d9c)* | sess-fixture/c100c147-1f6d-4a46-88a0-58b7d17254b9 | EXACT |  |
+| `requestId` | format <convID>/<uuid-v4> (or the continuation form) — *docs/re/ids-and-body.md §3 (ccpa.ComputeRequestID 0x101655d10, call 0x101d32d9c)* | sess-fixture/257dad9d-f1c7-4cf9-a782-e763d3925455 | EXACT |  |
 | `request` | the inner GenerateContentRequest object — *docs/re/ccpa-header-map.md §3c (MarshalRequest marshals v1internal.GenerateContentReque...* | {'contents': [{'role': 'user', 'parts': [{'text': 'hello'}]}], 'systemInstruction': {'role': 'user', 'parts': [{'text': 'be terse'}]}, 'tools': [{'functionDeclarations': [{'name': 'ping', 'description': 'p', 'parameters': {'type': 'object', 'properties': {}}}]}], 'generationConfig': {'thinkingConfig': {'includeThoughts': True, 'thinkingLevel': 'HIGH'}}, 'sessionId': '-8676053077380539193'} | EXACT |  |
 | `model` | the upstream model identifier string — *docs/re/ids-and-body-2.md §4 (user_agent/model in the wrapper field list); §3 routing* | gemini-4-hydrogen-high | VALUE_ONLY | bridge maps client aliases to upstream ids (MODEL_ALIASES) |
 | `userAgent` | literal antigravity — *docs/re/ids-and-body.md §4 (GetUserAgentName 0x101d11bd0; literal @0x103a37a25)* | antigravity | EXACT |  |
@@ -163,7 +163,7 @@ thinkingConfig keys (2): includeThoughts, thinkingLevel
 
 | item | app rule + evidence | bridge value | verdict | note |
 |---|---|---|---|---|
-| `request_id` | <convID>/<uuid-v4>; continuation branches add normConvID/unixMs/str/int32 — *docs/re/ids-and-body.md §3 (ComputeRequestID 0x101655d10, formats @0x1039b9e99 / @0x103...* | sess-fixture/c100c147-1f6d-4a46-88a0-58b7d17254b9 | EXACT |  |
+| `request_id` | <convID>/<uuid-v4>; continuation branches add normConvID/unixMs/str/int32 — *docs/re/ids-and-body.md §3 (ComputeRequestID 0x101655d10, formats @0x1039b9e99 / @0x103...* | sess-fixture/257dad9d-f1c7-4cf9-a782-e763d3925455 | EXACT |  |
 | `session_id_value` | signed decimal FNV-1a-64 of the conversation/cascade id — *docs/re/ids-and-body-2.md §2 (HashSessionID 0x101655c60)* | -8676053077380539193 | UNVERIFIED |  |
 | `prompt_id` | hex(sha256('antigravity/baic/prompt_id/v1' + trajectory + '/' + execution)[0:16]) — *docs/re/ids-and-body.md §1 (deriveBAICPromptID 0x101d13740, sha256 0x101d13794)* | (absent) | EXACT | AGY_BRIDGE_BAIC=1 emits it; the execution-id input is unverified |
 | `metadata_passthrough` | the request metadata map is copied verbatim to headers; the app contributes only reques... — *docs/re/ccpa-header-map.md §2 (copy 0x102ed6dc0; colon check 0x102ed6ac)* | (absent) | EXACT | bridge originates no passthrough metadata keys |
