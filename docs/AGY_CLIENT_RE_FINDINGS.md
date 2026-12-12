@@ -47,6 +47,7 @@ go1.28-20261207-RC00 cl/1038649476 +747bcf6f41 X:fieldtrack,boringcrypto,nogolis
 - Logging format strings: `host_path=%s Trace: 0x%s Sherlog: %s` and `Request User-Agent to %s:\nUser-Agent: %s`.
 - **UA is assembled at runtime** from `--override_user_agent_name` + `--override_ide_version`; no literal `antigravity/hub/...` string exists in the binary. Exact punctuation is still not proven (only the serialized flag inputs `antigravity`, `2.40.0`, build `5902526466359296`).
 - Flag **`--override_oauth_client_id`** exists: the harness can point the LS at a different OAuth client id.
+- **Wrapper fields now emitted by the bridge:** `userPromptId` (the same value sent as `X-Aicode-Prompt-Id`; an inference from the app having one prompt id per turn) and `enabledCreditTypes`, which is sent only when `AGY_BRIDGE_CREDIT_TYPES` holds a comma-separated list.
 
 ## 5. Request/response identifiers (new)
 

@@ -1134,7 +1134,15 @@ def _tool_config(tool_choice):
     return None
 
 
-def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None, continuation_token=None):
+def _credit_types(env=None):
+    """AGY_BRIDGE_CREDIT_TYPES as a list; empty when unset. No safe default exists today."""
+    env = os.environ if env is None else env
+    raw = (env.get("AGY_BRIDGE_CREDIT_TYPES") or "").strip()
+    return [t.strip() for t in raw.split(",") if t.strip()]
+
+
+def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None,
+                  continuation_token=None, user_prompt_id=None, credit_types=None):
     contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
     request = {"contents": contents}
     if system_parts:
@@ -1181,8 +1189,16 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
     if continuation_token:
         request["continuationToken"] = str(continuation_token)
     upstream_model = MODEL_ALIASES.get(model, model)
-    return {"project": project or PROJECT, "requestId": request_id, "request": request,
+    body = {"project": project or PROJECT, "requestId": request_id, "request": request,
             "model": upstream_model, "userAgent": "antigravity", "requestType": "agent"}
+    if user_prompt_id:
+        # Inference, not a captured fact: the app appears to use one prompt id for both
+        # the X-Aicode-Prompt-Id header and this field, so the caller reuses that value.
+        body["userPromptId"] = user_prompt_id
+    types = credit_types if credit_types is not None else _credit_types()
+    if types:
+        body["enabledCreditTypes"] = types
+    return body
 
 # ---- Response -> OpenAI chunks ----
 
@@ -1331,14 +1347,17 @@ class Handler(BaseHTTPRequestHandler):
             req_num = _STATS['requests']
         print(f"REQ {req_num} model={model} stream={stream}", flush=True)
         rid = identity.request_id()
+        prompt = _prompt_text(body.get("messages"))
+        prompt_id = identity.prompt_id(prompt)  # same value identity.headers sends as X-Aicode-Prompt-Id
         try:
             project = get_project()
             req = build_request(model, body.get("messages") or [], body.get("tools"),
-                                body.get("tool_choice"), stream, rid, params=body, project=project)
+                                body.get("tool_choice"), stream, rid, params=body, project=project,
+                                user_prompt_id=prompt_id)
             meta = {
                 "project": project,
                 "req_id": rid,
-                "prompt": _prompt_text(body.get("messages")),
+                "prompt": prompt,
                 "trajectory": req["request"].get("sessionId"),
             }
         except Exception as e:
@@ -1374,7 +1393,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     req2 = build_request(model, body.get("messages") or [], body.get("tools"),
                                          body.get("tool_choice"), stream, rid, params=body,
-                                         project=project)
+                                         project=project, user_prompt_id=prompt_id)
                     _degrade_tool_parts(req2)
                     logerr("retrying with degraded tool parts (unsigned history)")
                     payload = json.dumps(req2, separators=(",", ":")).encode()

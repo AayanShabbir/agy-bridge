@@ -1589,6 +1589,31 @@ class WireParityTests(unittest.TestCase):
                                    "req_vrtx_y")
         self.assertNotIn("continuationToken", req["request"])
 
+    def test_user_prompt_id_equals_header_prompt_id(self):
+        prompt = "hi"
+        pid = bridge.identity.prompt_id(prompt)
+        req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
+                                   "req_vrtx_z", user_prompt_id=pid)
+        self.assertEqual(req["userPromptId"], pid)
+        self.assertEqual(bridge.identity.headers("t", "p", prompt=prompt)["X-Aicode-Prompt-Id"], req["userPromptId"])
+
+    def test_user_prompt_id_absent_when_not_supplied(self):
+        req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
+                                   "req_vrtx_w")
+        self.assertNotIn("userPromptId", req)
+
+    def test_enabled_credit_types_absent_by_default(self):
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_CREDIT_TYPES": ""}):
+            req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
+                                       "req_vrtx_c0")
+        self.assertNotIn("enabledCreditTypes", req)
+
+    def test_enabled_credit_types_from_env(self):
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_CREDIT_TYPES": "GOOGLE_ONE_AI, ,GOOGLE_AI_PLUS"}):
+            req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
+                                       "req_vrtx_c1")
+        self.assertEqual(req["enabledCreditTypes"], ["GOOGLE_ONE_AI", "GOOGLE_AI_PLUS"])
+
     def test_cloud_stream_uses_h2_when_selected(self):
         sentinel = object()
         with mock.patch.object(bridge, "_HTTP_MODE", "h2"), \

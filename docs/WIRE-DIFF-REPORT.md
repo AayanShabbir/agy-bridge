@@ -48,7 +48,8 @@ Body (657 bytes for the sample turn):
   },
   "model": "gemini-3.8-flash-high",
   "userAgent": "antigravity",
-  "requestType": "agent"
+  "requestType": "agent",
+  "userPromptId": "p-c5f5d11a5a5a77adbec31799"
 }
 ```
 
@@ -106,8 +107,8 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 19 | Jetski trio | remote-control mode only | absent unless supplied | **correctly absent** | — |
 | 20 | `project` | `loadCodeAssist` result / tier-driven | `veta-507321` (env) | **different value, same field** | by project choice |
 | 21 | `requestType` | `"agent"` `[INF]` | `"agent"` | **likely identical** | — |
-| 22 | `userPromptId` wrapper field | present `[CODE]` | **absent** | **missing field** | needs capture for exact shape |
-| 23 | `enabledCreditTypes` wrapper field | present, e.g. `GOOGLE_ONE_AI` `[CODE]` | **absent** | **missing field** | value from `loadCodeAssist` |
+| 22 | `userPromptId` wrapper field | present `[CODE]` | now emitted, equal to the `X-Aicode-Prompt-Id` value `[CODE]` | **added** (equality `[INF]`) | — |
+| 23 | `enabledCreditTypes` wrapper field | present, e.g. `GOOGLE_ONE_AI` `[CODE]` | now emitted from `AGY_BRIDGE_CREDIT_TYPES` (comma-separated), omitted when unset | **added**, opt-in | operator supplies the value |
 | 24 | `userAgent` wrapper field | `[UNK]` value | `"antigravity"` | **unverified** | needs capture |
 | 25 | `sessionId` format | `[UNK]` | `sess-<24 hex>` | **unverified** | needs capture |
 | 26 | `thinkingConfig` | `[CODE]` field exists; levels set by model tier | always injected, `includeThoughts: true`, level from model suffix | **probably close, values unverified** | partial |
@@ -128,13 +129,15 @@ Ordered by how cheap the signal is to use:
 2. **`User-Agent`** — matches (row 6).
 3. **Header set completeness** — still distinguishable: the bridge omits `X-Aicode-Account-Track`, sherlog, extension, Vertex, originating-product, and (by default) `X-Goog-User-Project` (rows 11–16).
 4. **HTTP/2 + TLS fingerprint** — distinguishable: HTTP/1.1 by default, OpenSSL handshake (rows 4–5).
-5. **Wrapper field set** — distinguishable: no `userPromptId`, no `enabledCreditTypes` (rows 22–23).
+5. **Wrapper field set** — closer: `userPromptId` is now sent and `enabledCreditTypes` fills when the operator supplies it (rows 22–23).
 6. **Identifier shapes** — partially distinguishable: prompt/trajectory ids have the wrong derivation even though they look plausible (rows 8–9).
 7. **Volume and retry behaviour** — distinguishable and the most likely enforcement signal in practice.
 
-Rows 3, 5, and 7 are closed. Rows 11–16 are representable but unfilled. Rows 4–5 are the hard wall. Rows 8–9 and 22–26 need one capture to finish.
+Rows 3, 5, and 7 are closed. Rows 11–16 are representable but unfilled. Rows 4–5 are the hard wall. Rows 22–23 are now emitted (23 opt-in); rows 8–9 and 24–26 need one capture to finish.
 
 ## 4. What one packet capture would settle
+
+`userPromptId` is now emitted and equals the `X-Aicode-Prompt-Id` value; that equality is an inference from the app having one prompt id per turn, not a captured fact.
 
 Everything currently marked `[UNK]` or "needs value": the per-request header values for rows 11, 13–16; the exact body for rows 22–26; the prompt/trajectory id generators. The method already documented is a TLS-terminating proxy with a leaf cert plus `SSL_CERT_FILE` exported to the language server, and it leaves a root CA and live tokens behind unless cleaned.
 
