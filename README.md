@@ -73,7 +73,13 @@ archives contain the runnable modules.
    `~/.gemini/accounts/`. Set `AGY_BRIDGE_TOKEN_FILE` to pin one file; when it is
    set, the bridge uses only that file and fails rather than silently switching accounts.
 
-4. **Run the bridge.**
+4. **Choose the project.** Set `AGY_BRIDGE_PROJECT` to a GCP project owned by
+   the account (for example one returned by the app's `SearchGcpProjects`).
+   The bridge puts it in the request body and does **not** send
+   `X-Goog-User-Project`. Do not use `aicode-consumers`: it is a shared
+   free-tier project and returns `USER_PROJECT_DENIED`.
+
+5. **Run the bridge.**
 
    ```sh
    python3 agy_bridge.py

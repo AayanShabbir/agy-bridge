@@ -52,8 +52,6 @@ def headers(access_token, project, req_id=None, prompt=None, trajectory=None, ua
         h["X-Aicode-Prompt-Id"] = prompt_id(prompt)
     if trajectory:
         h["X-Aicode-Trajectory-Id"] = str(trajectory)
-    if project:
-        h["X-Goog-User-Project"] = str(project)
     return h
 
 

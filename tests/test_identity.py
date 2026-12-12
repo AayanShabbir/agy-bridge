@@ -30,7 +30,7 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(h["X-Aicode-Request-Id"], "req-1")
         self.assertEqual(h["X-Aicode-Prompt-Id"], identity.prompt_id("hello"))
         self.assertEqual(h["X-Aicode-Trajectory-Id"], "sess-1")
-        self.assertEqual(h["X-Goog-User-Project"], "proj")
+        self.assertNotIn("X-Goog-User-Project", h)
         self.assertIn("text/event-stream", h["Accept"])
         self.assertNotIn("X-Aicode-Account-Track", h)
         self.assertNotIn("X-Cloudaicompanion-Trace-Id", h)

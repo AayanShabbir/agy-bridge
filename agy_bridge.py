@@ -84,7 +84,10 @@ def catalog_id_allowed(mid):
     return m.startswith(CATALOG_PREFIXES)
 
 def get_project(refresh=False):
-    """Return the loadCodeAssist project, cached for an hour."""
+    """Return the owned GCP project (AGY_BRIDGE_PROJECT), cached loadCodeAssist project otherwise."""
+    override = os.environ.get("AGY_BRIDGE_PROJECT", "").strip()
+    if override:
+        return override
     now = time.time()
     with _PROJECT_LOCK:
         if not refresh and _PROJECT_CACHE.get("project") and now < _PROJECT_CACHE.get("expires", 0):
@@ -1088,6 +1091,9 @@ class Handler(BaseHTTPRequestHandler):
             with _PROJECT_LOCK:
                 project = _PROJECT_CACHE.get("project") or PROJECT
                 project_source = _PROJECT_CACHE.get("source") or ""
+            if os.environ.get("AGY_BRIDGE_PROJECT", "").strip():
+                project = os.environ["AGY_BRIDGE_PROJECT"].strip()
+                project_source = "env"
             self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "identity": {"ua": UA, "project": project, "project_source": project_source}})
         elif self.path == "/v1/models":
             with _MODELS_LOCK:
