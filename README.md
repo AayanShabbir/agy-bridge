@@ -17,7 +17,8 @@ OpenAI-style client can talk to it.
 ## Requirements
 
 - Python 3.9 or newer (tested with Python 3.12.13; the test suite also runs on 3.9.6).
-- No third-party packages. Standard library only.
+- Standard library only for the default HTTP/1.1 path. HTTP/2 parity needs the
+  optional `httpx[http2]` dependency (see `requirements.txt`).
 - A Google account that already has a CloudCode-backed refresh token on the machine
   (see Setup, step 2).
 
@@ -95,6 +96,7 @@ archives contain the runnable modules.
 | `AGY_BRIDGE_PORT` | `8794` | Localhost port to listen on. |
 | `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Pin one refresh-token file; when set, no account fallback. |
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
+| `AGY_BRIDGE_HTTP` | `1.1` | Upstream HTTP mode: `1.1`, `h2` (httpx HTTP/2 parity), or `auto` (h2 then 1.1 fallback). |
 | `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
 | `AGY_BRIDGE_APP_VERSION` | `2.40.0` | Version used in the default `User-Agent`. |
 | `AGY_BRIDGE_BUILD` | `5902526466359296` | Build suffix used in the default `User-Agent`. |
@@ -132,7 +134,7 @@ python3 -m unittest discover -s tests -v
 ## Layout
 
 ```
-agy_bridge.py          HTTP bridge entrypoint, OAuth, SSE, pooling, request/response mapping (stdlib only)
+agy_bridge.py          HTTP bridge entrypoint, OAuth, SSE, pooling, request/response mapping (stdlib; optional httpx for HTTP/2)
 agy_tool_schema.py     pure OpenAI tool-schema to CloudCode functionDeclarations conversion (stdlib only)
 identity.py            wire-identity helpers: User-Agent, correlation headers, project cache
 tests/test_bridge.py   offline unit and HTTP tests

@@ -494,6 +494,8 @@ _POOL = []
 _POOL_LOCK = threading.Lock()
 _POOL_MAX = 8
 _POOL_IDLE_TTL = 55.0
+# Upstream HTTP mode: "1.1" (default), "h2" (httpx HTTP/2 only), "auto" (h2 then fallback).
+_HTTP_MODE = (os.environ.get("AGY_BRIDGE_HTTP") or "1.1").strip().lower()
 _RETRYABLE_NET = (
     http.client.RemoteDisconnected,
     BrokenPipeError,
@@ -661,8 +663,88 @@ def _cloud_post(path, payload, headers=None, timeout=30):
         raise urllib.error.HTTPError(f"https://{HOST}{path}", status, reason, resp_hdrs, io.BytesIO(raw))
     return json.loads(raw)
 
+class _H2Response:
+    """File-like adapter over an httpx streaming response (read1/read/close)."""
+
+    def __init__(self, client, resp, it):
+        self._client = client
+        self._resp = resp
+        self._it = it
+        self._buf = bytearray()
+        self._done = False
+        self.status = resp.status_code
+        self.headers = resp.headers
+
+    def read1(self, n=65536):
+        while len(self._buf) < n and not self._done:
+            try:
+                self._buf.extend(next(self._it))
+            except StopIteration:
+                self._done = True
+            except Exception:
+                self._done = True
+                raise
+        if not self._buf:
+            return b""
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def read(self, n=-1):
+        out = bytearray()
+        while True:
+            chunk = self.read1(65536)
+            if not chunk:
+                break
+            out.extend(chunk)
+        return bytes(out)
+
+    def close(self):
+        try:
+            self._resp.close()
+        finally:
+            self._client.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+def _h2_stream(path, body_bytes, headers, timeout):
+    """One streaming POST over httpx HTTP/2. No default UA; no proxy trust."""
+    import httpx
+
+    hdrs = dict(headers or {})
+    hdrs.pop("Connection", None)
+    client = httpx.Client(http2=True, trust_env=False, timeout=timeout)
+    try:
+        req = client.build_request("POST", f"https://{HOST}{path}", content=body_bytes, headers=hdrs)
+        resp = client.send(req, stream=True)
+        if resp.status_code >= 400:
+            raw = resp.read()
+            status, reason, rh = resp.status_code, resp.reason_phrase, dict(resp.headers)
+            resp.close()
+            client.close()
+            raise urllib.error.HTTPError(f"https://{HOST}{path}", status, reason, rh, io.BytesIO(raw))
+        return _H2Response(client, resp, resp.iter_bytes())
+    except urllib.error.HTTPError:
+        raise
+    except Exception:
+        client.close()
+        raise
+
+
 def _cloud_stream(path, body_bytes, headers=None, timeout=180):
     body_bytes, hdrs = _maybe_gzip(body_bytes, headers)
+    if _HTTP_MODE in ("h2", "auto", "2"):
+        try:
+            return _h2_stream(path, body_bytes, hdrs, timeout)
+        except Exception as e:
+            if _HTTP_MODE != "auto":
+                raise
+            logerr(f"h2 stream failed, falling back to http/1.1: {e}")
     conn, resp = _cloud_request("POST", path, body_bytes, hdrs, timeout)
     if resp.status >= 400:
         try:
@@ -943,7 +1025,7 @@ def _tool_config(tool_choice):
     return None
 
 
-def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None):
+def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None, continuation_token=None):
     contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
     request = {"contents": contents}
     if system_parts:
@@ -987,6 +1069,8 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
         h.update(str(params["user"]).encode("utf-8", "ignore"))
     sid = str(params.get("session_id") or "")
     request["sessionId"] = sid if sid else f"sess-{h.hexdigest()[:20]}"
+    if continuation_token:
+        request["continuationToken"] = str(continuation_token)
     upstream_model = MODEL_ALIASES.get(model, model)
     return {"project": project or PROJECT, "requestId": request_id, "request": request,
             "model": upstream_model, "userAgent": "antigravity", "requestType": "agent"}

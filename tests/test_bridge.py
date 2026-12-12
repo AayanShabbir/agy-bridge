@@ -1363,7 +1363,7 @@ class DirectIdentityTests(unittest.TestCase):
                 bridge.call_upstream(b"{}", meta={"project": "p", "req_id": "r", "prompt": "hi", "trajectory": "s"}),
                 "ok",
             )
-        self.assertNotIn("X-Goog-User-Project", seen)
+        self.assertEqual(seen["X-Goog-User-Project"], "p")
         self.assertEqual(seen["X-Aicode-Request-Id"], "r")
         self.assertEqual(seen["X-Aicode-Trajectory-Id"], "s")
         self.assertIn("X-Aicode-Prompt-Id", seen)
@@ -1500,6 +1500,36 @@ class DirectIdentityTests(unittest.TestCase):
              mock.patch.object(bridge, "_cloud_post", return_value={"models": {"only-one": {}}}):
             with self.assertRaises(RuntimeError):
                 bridge.fetch_upstream_models()
+
+
+class WireParityTests(unittest.TestCase):
+    MESSAGES = [{"role": "user", "content": "hi"}]
+
+    def test_continuation_token_plumbed(self):
+        req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
+                                   "req_vrtx_x", continuation_token="tok-abc")
+        self.assertEqual(req["request"]["continuationToken"], "tok-abc")
+
+    def test_continuation_token_absent_by_default(self):
+        req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
+                                   "req_vrtx_y")
+        self.assertNotIn("continuationToken", req["request"])
+
+    def test_cloud_stream_uses_h2_when_selected(self):
+        sentinel = object()
+        with mock.patch.object(bridge, "_HTTP_MODE", "h2"), \
+             mock.patch.object(bridge, "_h2_stream", return_value=sentinel):
+            self.assertIs(bridge._cloud_stream("/x", b"{}", {}), sentinel)
+
+    def test_cloud_stream_auto_falls_back_when_h2_fails(self):
+        class _Resp:
+            status = 200
+            reason = "OK"
+            headers = {}
+        with mock.patch.object(bridge, "_HTTP_MODE", "auto"), \
+             mock.patch.object(bridge, "_h2_stream", side_effect=RuntimeError("no h2")), \
+             mock.patch.object(bridge, "_cloud_request", return_value=(object(), _Resp())):
+            self.assertEqual(bridge._cloud_stream("/x", b"{}", {}).status, 200)
 
 
 if __name__ == "__main__":
