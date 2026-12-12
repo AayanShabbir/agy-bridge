@@ -1058,7 +1058,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
             finally:
                 conn.close()
 
-        lines = [ln for ln in out_buf.getvalue().splitlines() if " completion " in ln]
+        lines = _wait_for_log(out_buf, " completion ", 1)
         self.assertEqual(len(lines), 1, out_buf.getvalue())
         self.assertRegex(
             lines[0],
@@ -1087,7 +1087,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
             finally:
                 conn.close()
 
-        lines2 = [ln for ln in out_buf2.getvalue().splitlines() if " completion " in ln]
+        lines2 = _wait_for_log(out_buf2, " completion ", 1)
         self.assertEqual(len(lines2), 1, out_buf2.getvalue())
         self.assertRegex(
             lines2[0],
@@ -1115,7 +1115,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
             finally:
                 conn.close()
 
-        lines3 = [ln for ln in out_buf3.getvalue().splitlines() if " completion " in ln]
+        lines3 = _wait_for_log(out_buf3, " completion ", 1)
         self.assertEqual(len(lines3), 1, out_buf3.getvalue())
         self.assertRegex(
             lines3[0],
@@ -1171,7 +1171,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-            lines = [ln for ln in out_buf.getvalue().splitlines() if "client_disconnect" in ln]
+            lines = _wait_for_log(out_buf, "client_disconnect", 1)
             self.assertEqual(len(lines), 1, out_buf.getvalue())
             self.assertRegex(
                 lines[0],
@@ -1530,6 +1530,65 @@ class WireParityTests(unittest.TestCase):
              mock.patch.object(bridge, "_h2_stream", side_effect=RuntimeError("no h2")), \
              mock.patch.object(bridge, "_cloud_request", return_value=(object(), _Resp())):
             self.assertEqual(bridge._cloud_stream("/x", b"{}", {}).status, 200)
+
+    def test_frame_continuation_extracts_token(self):
+        self.assertEqual(bridge._frame_continuation({"response": {"continuationToken": "t1"}}), "t1")
+        self.assertEqual(bridge._frame_continuation({"continuationToken": "t2"}), "t2")
+        self.assertIsNone(bridge._frame_continuation({"response": {}}))
+
+    def test_with_continuation_sets_field(self):
+        out = bridge._with_continuation(b'{"request":{"x":1}}', "tok")
+        self.assertEqual(json.loads(out)["request"]["continuationToken"], "tok")
+
+    def _fake_resp(self, chunks):
+        class FakeResp:
+            def __init__(self, items):
+                self.items = list(items)
+            def read1(self, n):
+                if not self.items:
+                    return b""
+                item = self.items.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+        return FakeResp(chunks)
+
+    def _frame(self, text, tok=None, finish=None):
+        obj = {"response": {"candidates": [{"content": {"parts": [{"text": text}]}}]}}
+        if tok:
+            obj["response"]["continuationToken"] = tok
+        if finish:
+            obj["response"]["candidates"][0]["finishReason"] = finish
+        return b"data: " + json.dumps(obj).encode() + b"\n\n"
+
+    def test_stream_resumes_after_break(self):
+        first = self._fake_resp([self._frame("a", tok="tok1"), ConnectionResetError("boom")])
+        second = self._fake_resp([self._frame("b", finish="STOP")])
+        with mock.patch.object(bridge, "call_upstream", return_value=second) as m:
+            frames = list(bridge.stream_frames_with_resume(first, b'{"request":{}}', {}))
+        texts = [t for f in frames for t in bridge.extract_from_frame(f)[0]]
+        self.assertEqual("".join(texts), "ab")
+        self.assertFalse(any("_agy_stream_error" in f for f in frames))
+        m.assert_called_once()
+        self.assertEqual(json.loads(m.call_args[0][0])["request"]["continuationToken"], "tok1")
+
+    def test_stream_gives_up_without_token(self):
+        first = self._fake_resp([ConnectionResetError("boom")])
+        with mock.patch.object(bridge, "call_upstream") as m:
+            frames = list(bridge.stream_frames_with_resume(first, b'{"request":{}}', {}))
+        self.assertTrue(any("_agy_stream_error" in f for f in frames))
+        m.assert_not_called()
+
+
+def _wait_for_log(buf, needle, want=1, timeout=2.0):
+    """Wait for the handler thread to flush its log line into a patched stdout."""
+    import time as _t
+    end = _t.time() + timeout
+    while True:
+        lines = [ln for ln in buf.getvalue().splitlines() if needle in ln]
+        if len(lines) >= want or _t.time() >= end:
+            return lines
+        _t.sleep(0.02)
 
 
 if __name__ == "__main__":

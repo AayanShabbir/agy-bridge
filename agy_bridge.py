@@ -807,6 +807,61 @@ def call_upstream(body_bytes, timeout=180, headers=None, meta=None):
             raise
     raise RuntimeError("unreachable")
 
+# ---- continuation resume (P4) ----------------------------------------------
+
+def _frame_continuation(frame):
+    """Pull a continuation token out of an SSE frame, wherever it sits."""
+    if not isinstance(frame, dict):
+        return None
+    for obj in (frame, frame.get("response"), frame.get("metadata")):
+        if isinstance(obj, dict):
+            tok = obj.get("continuationToken") or obj.get("latestContinuationToken")
+            if tok:
+                return str(tok)
+    return None
+
+
+def _with_continuation(payload, token):
+    """Return payload bytes with request.continuationToken set."""
+    try:
+        obj = json.loads(payload)
+    except Exception:
+        return payload
+    req = obj.get("request")
+    if not isinstance(req, dict):
+        req = obj["request"] = {}
+    req["continuationToken"] = token
+    return json.dumps(obj, separators=(",", ":")).encode()
+
+
+def stream_frames_with_resume(resp, payload, meta, max_resume=1):
+    """Yield SSE frames; on a mid-stream break, resume once from the last token."""
+    token = None
+    resumes = 0
+    cur = resp
+    while True:
+        broke = None
+        for frame in parse_sse_stream(cur):
+            if "_agy_stream_error" in frame:
+                broke = frame["_agy_stream_error"]
+                break
+            tok = _frame_continuation(frame)
+            if tok:
+                token = tok
+            yield frame
+        if broke is None:
+            break
+        if not token or resumes >= max_resume:
+            yield {"_agy_stream_error": broke}
+            break
+        resumes += 1
+        logerr(f"stream interrupted ({broke}); resuming with continuation token")
+        try:
+            cur = call_upstream(_with_continuation(payload, token), meta=meta)
+        except Exception as e:
+            yield {"_agy_stream_error": f"resume failed: {type(e).__name__}: {e}"}
+            break
+
 # ---- OpenAI request -> CloudCode request mapping ----
 
 # --- multimodal content (added 2026-10-12) -------------------------------------
@@ -1268,7 +1323,8 @@ class Handler(BaseHTTPRequestHandler):
                                          project=project)
                     _degrade_tool_parts(req2)
                     logerr("retrying with degraded tool parts (unsigned history)")
-                    resp = call_upstream(json.dumps(req2, separators=(",", ":")).encode(), meta=meta)
+                    payload = json.dumps(req2, separators=(",", ":")).encode()
+                    resp = call_upstream(payload, meta=meta)
                 except urllib.error.HTTPError as e2:
                     with _STATS_LOCK:
                         _STATS['errors'] += 1
@@ -1344,7 +1400,7 @@ class Handler(BaseHTTPRequestHandler):
 
             full_text, thought_buf, tool_calls, finish, usage_meta = [], [], [], None, {}
             stream_error = None
-            for frame in parse_sse_stream(resp):
+            for frame in stream_frames_with_resume(resp, payload, meta):
                 if "_agy_stream_error" in frame:
                     stream_error = frame["_agy_stream_error"]
                     break
