@@ -1363,7 +1363,7 @@ class DirectIdentityTests(unittest.TestCase):
                 bridge.call_upstream(b"{}", meta={"project": "p", "req_id": "r", "prompt": "hi", "trajectory": "s"}),
                 "ok",
             )
-        self.assertEqual(seen["X-Goog-User-Project"], "p")
+        self.assertNotIn("X-Goog-User-Project", seen)
         self.assertEqual(seen["X-Aicode-Request-Id"], "r")
         self.assertEqual(seen["X-Aicode-Trajectory-Id"], "s")
         self.assertIn("X-Aicode-Prompt-Id", seen)

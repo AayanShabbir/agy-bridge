@@ -54,8 +54,10 @@ def headers(access_token, project, req_id=None, prompt=None, trajectory=None, ua
         h["X-Aicode-Prompt-Id"] = prompt_id(prompt)
     if trajectory:
         h["X-Aicode-Trajectory-Id"] = str(trajectory)
-    # Quota header only for an owned project; aicode-consumers 403s (README).
-    if project and project != "aicode-consumers":
+    # Opt-in only: live testing showed body-only project works and this header can
+    # trigger SERVICE_DISABLED. Enable with AGY_BRIDGE_QUOTA_HEADER=1.
+    if (project and project != "aicode-consumers"
+            and os.environ.get("AGY_BRIDGE_QUOTA_HEADER", "").strip().lower() in ("1", "true", "yes", "on")):
         h["X-Goog-User-Project"] = str(project)
     return h
 
