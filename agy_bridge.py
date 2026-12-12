@@ -22,7 +22,7 @@ OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thoug
 prefix only when asked (AGY_BRIDGE_THOUGHTS=1), otherwise skipped.
 """
 from collections import OrderedDict
-import atexit, gzip, hashlib, hmac, http.client, io, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import atexit, gzip, hashlib, hmac, http.client, io, ipaddress, json, os, re, socket, sqlite3, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import identity
@@ -52,6 +52,16 @@ UA = identity.user_agent()
 PROJECT_CACHE = os.path.join(CONFIG_DIR, "load_code_assist.json")
 _PROJECT_CACHE = {}
 _PROJECT_LOCK = threading.Lock()
+_TOKEN_SOURCE = ""
+
+
+def _token_key():
+    path = _TOKEN_SOURCE or TOKEN_FILE
+    try:
+        st = os.stat(path)
+        return f"{path}:{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return path
 # Fallback only, used if the live catalog fetch fails. Advertised catalog is
 # restricted to Gemini 3.8 Flash, Claude Sonnet/Opus 5.5, Gemini 4 Argon, Hydrogen and Neon.
 STATIC_MODELS = ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
@@ -79,7 +89,8 @@ def get_project(refresh=False):
     with _PROJECT_LOCK:
         if not refresh and _PROJECT_CACHE.get("project") and now < _PROJECT_CACHE.get("expires", 0):
             return _PROJECT_CACHE["project"]
-    cached = None if refresh else identity.load_project_cache(PROJECT_CACHE)
+    token_key = _token_key()
+    cached = None if refresh else identity.load_project_cache(PROJECT_CACHE, token_key)
     if cached:
         with _PROJECT_LOCK:
             _PROJECT_CACHE.update(cached)
@@ -98,7 +109,7 @@ def get_project(refresh=False):
         current = data.get("currentTier") if isinstance(data, dict) else None
         if isinstance(current, dict):
             tier = current.get("name") or current.get("id") or ""
-        cache = identity.save_project_cache(PROJECT_CACHE, project, tier)
+        cache = identity.save_project_cache(PROJECT_CACHE, project, tier, token_key=token_key)
         with _PROJECT_LOCK:
             _PROJECT_CACHE.update(cache)
         return project
@@ -168,6 +179,7 @@ DUMP_SENTINEL = os.path.join(CONFIG_DIR, "DUMPS_ON")
 THINKING_BUDGET = {"gemini-3.1-pro-low": 300}
 THINKING = os.environ.get("AGY_BRIDGE_THOUGHTS", "0") == "1"
 SSE_KEEPALIVE_INTERVAL = 10.0
+MAX_BODY_BYTES = 32 * 1024 * 1024
 
 def logerr(msg):
     try:
@@ -299,10 +311,6 @@ def sig_prune(max_age_days=7):
     except Exception:
         return 0
 
-def _sig_touch_mem(tc_id, sig):
-    """Record a signature SEEN in an upstream response (so restarts don't matter)."""
-    sig_put(tc_id, sig)
-
 # ---- OAuth credentials & access token cache ----
 
 _tok = {"access_token": None, "expires": 0}
@@ -318,6 +326,7 @@ def _refresh_token_from(path):
         return ""
 
 def load_refresh_token():
+    global _TOKEN_SOURCE
     explicit = os.environ.get("AGY_BRIDGE_TOKEN_FILE")
     candidates = [TOKEN_FILE] if explicit else [
         TOKEN_FILE,
@@ -327,6 +336,9 @@ def load_refresh_token():
         if os.path.exists(p):
             rt = _refresh_token_from(p)
             if rt:
+                if p != _TOKEN_SOURCE:
+                    logerr(f"token source: {os.path.basename(p)}")
+                _TOKEN_SOURCE = p
                 return rt
     if explicit:
         raise RuntimeError(f"AGY_BRIDGE_TOKEN_FILE has no refresh_token: {TOKEN_FILE}")
@@ -334,8 +346,12 @@ def load_refresh_token():
     if os.path.isdir(accounts_dir):
         for fname in sorted(os.listdir(accounts_dir)):
             if fname.endswith(".json"):
-                rt = _refresh_token_from(os.path.join(accounts_dir, fname))
+                p = os.path.join(accounts_dir, fname)
+                rt = _refresh_token_from(p)
                 if rt:
+                    if p != _TOKEN_SOURCE:
+                        logerr(f"token source: {os.path.basename(p)}")
+                    _TOKEN_SOURCE = p
                     return rt
     raise RuntimeError("No valid Google OAuth refresh token found in ~/.gemini/")
 
@@ -357,6 +373,12 @@ def _invalidate_token(expected_token=None):
         _tok["expires"] = 0
         try:
             os.unlink(TOKEN_CACHE)
+        except OSError:
+            pass
+        with _PROJECT_LOCK:
+            _PROJECT_CACHE.clear()
+        try:
+            os.unlink(PROJECT_CACHE)
         except OSError:
             pass
 
@@ -431,7 +453,11 @@ def parse_sse_stream(resp):
     scan_from = 0
     read_fn = resp.read1 if hasattr(resp, "read1") else resp.read
     while True:
-        chunk = read_fn(65536)
+        try:
+            chunk = read_fn(65536)
+        except (ConnectionResetError, BrokenPipeError, http.client.IncompleteRead, ssl.SSLError, TimeoutError) as e:
+            yield {"_agy_stream_error": f"{type(e).__name__}: {e}"}
+            return
         if not chunk:
             break
         buf.extend(chunk)
@@ -698,14 +724,33 @@ def call_upstream(body_bytes, timeout=180, headers=None, meta=None):
 
 # ---- OpenAI request -> CloudCode request mapping ----
 
-ROLE_MAP = {"user": "user", "assistant": "model", "system": None, "tool": "user"}
-
 # --- multimodal content (added 2026-10-12) -------------------------------------
 _IMAGE_FETCH_MAX = 12 * 1024 * 1024
 _IMAGE_FETCH_TIMEOUT = 30
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def _url_host_is_public(host):
+    """Reject loopback, private, link-local and other non-public targets."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        except ValueError:
+            return False
+        if ip.version == 6 and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            return False
+    return True
+
 def _image_url_to_part(url):
-    """data: URL or http(s) URL -> Gemini inlineData part; None when it cannot be inlined."""
+    """data: URL or public http(s) URL -> Gemini inlineData part; None when it cannot be inlined."""
     import base64, mimetypes, urllib.request
     if not url or not isinstance(url, str):
         return None
@@ -718,8 +763,15 @@ def _image_url_to_part(url):
             return None
     if url.startswith("http://") or url.startswith("https://"):
         try:
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError:
+            return None
+        if not parsed.hostname or not _url_host_is_public(parsed.hostname):
+            return None
+        try:
             req = urllib.request.Request(url, headers={"User-Agent": "agy-bridge/1.0"})
-            with urllib.request.urlopen(req, timeout=_IMAGE_FETCH_TIMEOUT) as resp:
+            opener = urllib.request.build_opener(_NoRedirect)
+            with opener.open(req, timeout=_IMAGE_FETCH_TIMEOUT) as resp:
                 raw = resp.read(_IMAGE_FETCH_MAX + 1)
                 if len(raw) > _IMAGE_FETCH_MAX or not raw:
                     return None
@@ -877,6 +929,17 @@ def _degrade_tool_parts(req):
     return req
 
 
+def _tool_config(tool_choice):
+    if tool_choice == "required":
+        return {"functionCallingConfig": {"mode": "ANY"}}
+    if isinstance(tool_choice, dict):
+        fn = tool_choice.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if name:
+            return {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": [name]}}
+    return None
+
+
 def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None):
     contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
     request = {"contents": contents}
@@ -884,6 +947,9 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
         request["systemInstruction"] = {"role": "user", "parts": [{"text": "\n\n".join(system_parts)}]}
     if cc_tools:
         request["tools"] = cc_tools
+        tc = _tool_config(tool_choice)
+        if tc:
+            request["toolConfig"] = tc
     _budget = THINKING_BUDGET.get(model)
     _m_low = (model or "").lower()
     if _budget is not None:
@@ -914,7 +980,9 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
         h.update(system_parts[0].encode("utf-8", "ignore"))
     if contents:
         h.update(json.dumps(contents[0], sort_keys=True).encode("utf-8", "ignore"))
-    sid = str(params.get("user") or params.get("session_id") or "")
+    if params.get("user"):
+        h.update(str(params["user"]).encode("utf-8", "ignore"))
+    sid = str(params.get("session_id") or "")
     request["sessionId"] = sid if sid else f"sess-{h.hexdigest()[:20]}"
     upstream_model = MODEL_ALIASES.get(model, model)
     return {"project": project or PROJECT, "requestId": request_id, "request": request,
@@ -974,12 +1042,18 @@ def _api_key():
     try:
         with open(os.path.join(CONFIG_DIR, "api_key")) as f:
             return f.read().strip()
-    except OSError:
+    except FileNotFoundError:
         return ""
+    except OSError:
+        return None
 
 
 def _authorized(handler):
     key = _api_key()
+    if key is None:
+        handler.close_connection = True
+        handler._json(500, {"error": {"message": "api key unreadable"}})
+        return None
     if not key:
         return True  # loopback dev mode; deploy writes state/api_key
     got = handler.headers.get("Authorization", "")
@@ -1026,12 +1100,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions":
             self._json(404, {"error": {"message": "not found"}})
             return
-        if not _authorized(self):
+        auth = _authorized(self)
+        if auth is None:
+            return
+        if not auth:
             self.close_connection = True
             self._json(401, {"error": {"message": "unauthorized"}})
             return
         try:
             n = int(self.headers.get("Content-Length", "0") or 0)
+        except Exception:
+            self._json(400, {"error": {"message": "bad Content-Length"}})
+            return
+        if n < 0 or n > MAX_BODY_BYTES:
+            self.close_connection = True
+            self._json(413, {"error": {"message": "request body too large"}})
+            return
+        try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception as e:
             self._json(400, {"error": {"message": f"bad json: {e}"}})
@@ -1168,7 +1253,11 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
             full_text, thought_buf, tool_calls, finish, usage_meta = [], [], [], None, {}
+            stream_error = None
             for frame in parse_sse_stream(resp):
+                if "_agy_stream_error" in frame:
+                    stream_error = frame["_agy_stream_error"]
+                    break
                 if stream and time.monotonic() - last_emit >= SSE_KEEPALIVE_INTERVAL:
                     send_chunk(b": keep-alive\n\n")
                     last_emit = time.monotonic()
@@ -1203,6 +1292,15 @@ class Handler(BaseHTTPRequestHandler):
                              "choices": [{"index": 0, "delta": {"tool_calls": [{"index": len(tool_calls)-1, **tc}]}, "finish_reason": None}]})
                 if pending_sigs:
                     sig_put_batch(pending_sigs)
+
+            if stream_error:
+                if stream:
+                    sse({"error": {"message": f"upstream stream interrupted: {stream_error}", "type": "upstream_error"}})
+                else:
+                    with _STATS_LOCK:
+                        _STATS['errors'] += 1
+                    self._json(502, {"error": {"message": f"upstream stream interrupted: {stream_error}", "type": "upstream_error"}})
+                    return
 
             final_content = "".join(full_text)
             _est_pt = sum(len(str(m.get("content") or "")) for m in (body.get("messages") or [])) // 4

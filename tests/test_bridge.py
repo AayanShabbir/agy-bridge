@@ -944,6 +944,35 @@ class Phase2ReliabilityTests(unittest.TestCase):
         )["request"]
         self.assertIn("tools", req_auto)
 
+    def test_tool_choice_required_and_named(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        req = bridge.build_request(
+            "gemini-4-neon-high", msgs, RequestMappingTests.TOOLS, "required", False, "req-required"
+        )["request"]
+        self.assertEqual(req["toolConfig"]["functionCallingConfig"]["mode"], "ANY")
+
+        req = bridge.build_request(
+            "gemini-4-neon-high", msgs, RequestMappingTests.TOOLS,
+            {"type": "function", "function": {"name": "get_weather"}}, False, "req-named"
+        )["request"]
+        cfg = req["toolConfig"]["functionCallingConfig"]
+        self.assertEqual(cfg["mode"], "ANY")
+        self.assertEqual(cfg["allowedFunctionNames"], ["get_weather"])
+
+    def test_session_id_is_stable_and_hashes_user(self):
+        msgs = [{"role": "user", "content": "hi"}]
+
+        def sid(user):
+            return bridge.build_request(
+                "gemini-4-neon-high", msgs, None, None, False, "req-sid", params={"user": user}
+            )["request"]["sessionId"]
+
+        a, b, c = sid("alice"), sid("alice"), sid("bob")
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertTrue(a.startswith("sess-"))
+        self.assertNotIn("alice", a)
+
     def test_sse_keepalive_emitted_during_hidden_thinking_without_corrupting_chunks(self):
         class SlowThoughtStream:
             def __init__(self):
@@ -1213,6 +1242,39 @@ class DirectIdentityTests(unittest.TestCase):
                 bridge._PROJECT_CACHE.clear()
                 bridge._PROJECT_CACHE.update(saved[1])
 
+    def test_invalidate_token_clears_project_cache(self):
+        old_project_cache, old_token_cache = bridge.PROJECT_CACHE, bridge.TOKEN_CACHE
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge.PROJECT_CACHE = os.path.join(tmp, "project.json")
+            bridge.TOKEN_CACHE = os.path.join(tmp, "token.json")
+            bridge.identity.save_project_cache(bridge.PROJECT_CACHE, "p")
+            bridge._PROJECT_CACHE.update({"project": "p"})
+            bridge._tok.update({"access_token": "a", "expires": time.time() + 100})
+            bridge._invalidate_token("a")
+            self.assertEqual(bridge._PROJECT_CACHE, {})
+            self.assertFalse(os.path.exists(bridge.PROJECT_CACHE))
+        bridge.PROJECT_CACHE, bridge.TOKEN_CACHE = old_project_cache, old_token_cache
+
+    def test_image_url_rejects_private_targets(self):
+        self.assertIsNone(bridge._image_url_to_part("http://127.0.0.1:9/x"))
+        self.assertIsNone(bridge._image_url_to_part("http://169.254.169.254/latest/meta-data"))
+        self.assertIsNone(bridge._image_url_to_part("http://[::1]/"))
+
+    def test_parse_sse_stream_reports_upstream_reset(self):
+        class ResettingStream:
+            def __init__(self):
+                self._sent = False
+
+            def read1(self, n=65536):
+                if not self._sent:
+                    self._sent = True
+                    return b'data: {"response":{}}\n\n'
+                raise ConnectionResetError("boom")
+
+        frames = list(bridge.parse_sse_stream(ResettingStream()))
+        self.assertEqual(frames[0]["response"], {})
+        self.assertIn("_agy_stream_error", frames[-1])
+
     def test_single_flight_refresh(self):
         saved = (bridge.OAUTH_FILE, bridge.TOKEN_CACHE, dict(bridge._tok))
         calls = []
@@ -1388,6 +1450,41 @@ class DirectIdentityTests(unittest.TestCase):
                 resp = conn.getresponse()
                 self.assertEqual(resp.status, 400)
                 self.assertIn("JSON object", json.loads(resp.read())["error"]["message"])
+                conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_chat_fails_closed_when_key_unreadable(self):
+        srv = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), bridge.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        raw = json.dumps({"messages": []}).encode()
+        try:
+            with mock.patch.object(bridge, "_api_key", return_value=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("POST", "/v1/chat/completions", body=raw,
+                             headers={"Content-Type": "application/json",
+                                      "Content-Length": str(len(raw))})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 500)
+                self.assertIn("unreadable", json.loads(resp.read())["error"]["message"])
+                conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_chat_rejects_oversized_body(self):
+        srv = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), bridge.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        try:
+            with mock.patch.object(bridge, "_api_key", return_value=""):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("POST", "/v1/chat/completions", body=b"",
+                             headers={"Content-Length": str(bridge.MAX_BODY_BYTES + 1)})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 413)
                 conn.close()
         finally:
             srv.shutdown()

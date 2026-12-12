@@ -57,6 +57,13 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(cached["tier"], "tier")
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
+    def test_project_cache_token_key_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "project.json")
+            identity.save_project_cache(path, "proj", "tier", ttl=60, token_key="a")
+            self.assertIsNone(identity.load_project_cache(path, "b"))
+            self.assertEqual(identity.load_project_cache(path, "a")["project"], "proj")
+
     def test_expired_project_cache_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "project.json")

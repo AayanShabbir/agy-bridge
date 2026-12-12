@@ -73,22 +73,25 @@ def parse_project(payload):
     return ""
 
 
-def load_project_cache(path):
+def load_project_cache(path, token_key=None):
     try:
         with open(path) as f:
             data = json.load(f)
         if isinstance(data, dict) and data.get("project") and time.time() < float(data.get("expires", 0)):
+            if token_key is not None and data.get("token_key") != token_key:
+                return None
             return data
     except Exception:
         pass
     return None
 
 
-def save_project_cache(path, project, tier="", ttl=3600, source="loadCodeAssist"):
+def save_project_cache(path, project, tier="", ttl=3600, source="loadCodeAssist", token_key=""):
     data = {
         "project": project,
         "tier": tier or "",
         "source": source,
+        "token_key": token_key,
         "fetched_at": time.time(),
         "expires": time.time() + ttl,
     }
