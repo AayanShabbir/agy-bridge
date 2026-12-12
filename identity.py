@@ -78,14 +78,14 @@ def fnv1a64(text):
 
 
 def session_id(conversation_id):
-    """Body sessionId: decimal FNV-1a-64 of the conversation id.
+    """Body sessionId: signed decimal FNV-1a-64 of the conversation id.
 
     The app hashes a string at requestOptions+0x60 whose identity (cascade vs
     trajectory id) is unverified; this keeps the value opaque.
     """
-    # shortcut: unsigned decimal; the app's FormatInt(int64) form would carry a
-    # leading '-' for half of hashes, upgrade if a capture shows one.
-    return str(fnv1a64(conversation_id))
+    h = fnv1a64(conversation_id)
+    # strconv.FormatInt(int64(h), 10): same bits, so half of hashes print negative.
+    return str(h - (1 << 64) if h >> 63 else h)
 
 
 def account_track(env=None):

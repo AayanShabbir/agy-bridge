@@ -227,7 +227,7 @@ class RequestMappingTests(unittest.TestCase):
     def test_session_id_is_deterministic_when_absent(self):
         a = self.build()["request"]["sessionId"]
         b = self.build()["request"]["sessionId"]
-        self.assertTrue(a.isdigit(), a)
+        self.assertRegex(a, r"^-?\d+$")
         self.assertEqual(a, b)
 
     def test_claude_alias_maps_model_and_sets_tool_ids(self):
@@ -1044,7 +1044,7 @@ class Phase2ReliabilityTests(unittest.TestCase):
         a, b, c = sid("alice"), sid("alice"), sid("bob")
         self.assertEqual(a, b)
         self.assertNotEqual(a, c)
-        self.assertTrue(a.isdigit(), a)
+        self.assertRegex(a, r"^-?\d+$")
         self.assertNotIn("alice", a)
 
     def test_sse_keepalive_emitted_during_hidden_thinking_without_corrupting_chunks(self):
@@ -1602,8 +1602,16 @@ class WireParityTests(unittest.TestCase):
         req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
                                    "req_vrtx_s", conversation_id=conv)
         self.assertEqual(req["request"]["sessionId"], bridge.identity.session_id(conv))
-        self.assertTrue(req["request"]["sessionId"].isdigit())
+        self.assertRegex(req["request"]["sessionId"], r"^-?\d+$")
         self.assertNotEqual(req["request"]["sessionId"], conv)
+
+    def test_session_id_renders_high_bit_hash_as_negative(self):
+        # Go's strconv.FormatInt prints the same bits as a signed int64.
+        conv = next(s for s in (f"hi-bit-{i}" for i in range(1000))
+                    if bridge.identity.fnv1a64(s) >> 63)
+        h = bridge.identity.fnv1a64(conv)
+        self.assertEqual(bridge.identity.session_id(conv), str(h - (1 << 64)))
+        self.assertTrue(bridge.identity.session_id(conv).startswith("-"))
 
     def test_user_prompt_id_absent_when_not_supplied(self):
         req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
