@@ -462,6 +462,35 @@ class Phase1AndRound2Tests(unittest.TestCase):
             self.assertNotIn("Accept-Encoding", s_hdrs)
             self.assertEqual(gzip.decompress(s_body), raw)
 
+    @staticmethod
+    def _header_values(hdrs, name):
+        return [v for k, v in dict(hdrs or {}).items() if k.lower() == name]
+
+    def test_stdlib_transport_sends_exactly_gzip_accept_encoding(self):
+        conn = mock.MagicMock()
+        conn.sock = None
+        with mock.patch.object(bridge, "_pool_get", return_value=(conn, False)), \
+             mock.patch.object(bridge, "_pool_put"):
+            bridge._cloud_request("POST", "/p", b"{}",
+                                  {"Authorization": "Bearer t", "accept-encoding": "gzip, deflate"},
+                                  10)
+        sent = conn.request.call_args.kwargs["headers"]
+        self.assertEqual(sent["Accept-Encoding"], "gzip")
+        self.assertEqual(self._header_values(sent, "accept-encoding"), ["gzip"])
+
+    def test_h2_transport_sends_exactly_gzip_accept_encoding(self):
+        client = mock.MagicMock()
+        client.send.return_value.status_code = 200
+        client.send.return_value.headers = {}
+        client.send.return_value.iter_bytes.return_value = iter(())
+        fake_httpx = mock.MagicMock()
+        fake_httpx.Client.return_value = client
+        with mock.patch.dict(sys.modules, {"httpx": fake_httpx}):
+            bridge._h2_stream("/x", b"{}", {"Authorization": "Bearer t"}, 10).close()
+        sent = client.build_request.call_args.kwargs["headers"]
+        self.assertEqual(sent["Accept-Encoding"], "gzip")
+        self.assertEqual(self._header_values(sent, "accept-encoding"), ["gzip"])
+
     def test_pool_idle_ttl_and_stale_socket_retry(self):
         for exc_cls in (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError,
                         ssl.SSLEOFError, TimeoutError, http.client.CannotSendRequest, http.client.BadStatusLine):

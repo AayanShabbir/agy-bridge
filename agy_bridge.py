@@ -687,8 +687,14 @@ def _maybe_gzip(body_bytes, headers):
         hdrs["Content-Encoding"] = "gzip"
     return body_bytes, hdrs
 
+def _with_gzip_accept(hdrs):
+    """Go's net/http sends exactly `gzip`; httpx would add deflate/br/zstd."""
+    out = {k: v for k, v in (hdrs or {}).items() if k.lower() != "accept-encoding"}
+    out["Accept-Encoding"] = "gzip"
+    return out
+
 def _cloud_request(method, path, body_bytes, headers, timeout):
-    hdrs = dict(headers or {})
+    hdrs = _with_gzip_accept(headers)
     hdrs["Connection"] = "keep-alive"
     for attempt in range(2):
         conn, reused = _pool_get(timeout)
@@ -790,7 +796,7 @@ def _h2_stream(path, body_bytes, headers, timeout):
     """One streaming POST over httpx HTTP/2. No default UA; no proxy trust."""
     import httpx
 
-    hdrs = dict(headers or {})
+    hdrs = _with_gzip_accept(headers)
     hdrs.pop("Connection", None)
     client = httpx.Client(http2=True, trust_env=False, timeout=timeout)
     try:

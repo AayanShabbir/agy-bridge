@@ -53,7 +53,7 @@ Body (657 bytes for the sample turn):
 }
 ```
 
-Bodies ≥1024 bytes also get `Content-Encoding: gzip` (the bridge does not add an `Accept-Encoding` request header).
+Bodies ≥1024 bytes also get `Content-Encoding: gzip`; every request sends `Accept-Encoding: gzip`, matching Go's net/http default.
 
 ### 1.2 Official app (best reconstruction)
 
