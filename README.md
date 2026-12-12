@@ -97,6 +97,7 @@ archives contain the runnable modules.
 | `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Pin one refresh-token file; when set, no account fallback. |
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
 | `AGY_BRIDGE_HTTP` | `1.1` | Upstream HTTP mode: `1.1`, `h2` (httpx HTTP/2 parity), or `auto` (h2 then 1.1 fallback). |
+| `AGY_BRIDGE_QUOTA_HEADER` | `0` | `1` sends `X-Goog-User-Project` for an owned project. Off by default; it can 403 with `SERVICE_DISABLED`. |
 | `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
 | `AGY_BRIDGE_APP_VERSION` | `2.40.0` | Version used in the default `User-Agent`. |
 | `AGY_BRIDGE_BUILD` | `5902526466359296` | Build suffix used in the default `User-Agent`. |
