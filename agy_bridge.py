@@ -24,7 +24,7 @@ OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thoug
 prefix only when asked (AGY_BRIDGE_THOUGHTS=1), otherwise skipped.
 """
 from collections import OrderedDict
-import atexit, base64, gzip, hashlib, hmac, http.client, io, ipaddress, json, os, re, socket, sqlite3, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import atexit, base64, gzip, hashlib, hmac, http.client, importlib.util, io, ipaddress, json, os, re, shutil, socket, sqlite3, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import identity
@@ -548,8 +548,12 @@ _POOL = []
 _POOL_LOCK = threading.Lock()
 _POOL_MAX = 8
 _POOL_IDLE_TTL = 55.0
-# Upstream HTTP mode: "auto" (default: h2 when httpx is installed, else 1.1), "1.1", "h2".
-_HTTP_MODE = (os.environ.get("AGY_BRIDGE_HTTP") or "auto").strip().lower()
+# Upstream HTTP mode: "auto" (default: h2 when httpx is installed, else 1.1), "1.1", "h2",
+# "go" (Go sidecar; opt-in, falls back to auto when the binary is absent).
+_HTTP_MODE = (os.environ.get("AGY_BRIDGE_TRANSPORT") or os.environ.get("AGY_BRIDGE_HTTP") or "auto").strip().lower()
+# Emit Go's h2 pseudo-header order from httpcore (docs/re/h2-order.md).
+_H2_GO_ORDER = (os.environ.get("AGY_BRIDGE_H2_GO_ORDER") or "").strip().lower() in ("1", "true", "yes")
+_H2_ORDER_STATE = None
 _HTTP2_AVAILABLE = None
 
 
@@ -566,9 +570,11 @@ def _http2_available():
 
 
 def _effective_http_mode():
-    """Mode that will actually be attempted: auto resolves to h2 or 1.1."""
+    """Mode that will actually be attempted: auto resolves to h2 or 1.1, go to go when built."""
     if _HTTP_MODE == "auto":
         return "h2" if _http2_available() else "1.1"
+    if _HTTP_MODE == "go":
+        return "go" if _sidecar_path() else ("h2" if _http2_available() else "1.1")
     return _HTTP_MODE
 _RETRYABLE_NET = (
     http.client.RemoteDisconnected,
@@ -796,6 +802,7 @@ def _h2_stream(path, body_bytes, headers, timeout):
     """One streaming POST over httpx HTTP/2. No default UA; no proxy trust."""
     import httpx
 
+    _ensure_h2_go_order()
     hdrs = _with_gzip_accept(headers)
     hdrs.pop("Connection", None)
     client = httpx.Client(http2=True, trust_env=False, timeout=timeout)
@@ -816,9 +823,224 @@ def _h2_stream(path, body_bytes, headers, timeout):
         raise
 
 
+_SIDECAR_NAME = "agy-sidecar"
+_SIDECAR_LOCK = threading.Lock()
+_SIDECAR_PROC = None
+_SIDECAR_WARNED = False
+
+
+class _SidecarUnavailable(RuntimeError):
+    """The sidecar is missing or could not be started; caller may fall back."""
+
+
+def _sidecar_path():
+    """AGY_BRIDGE_SIDECAR, else sidecar/agy-sidecar next to the repo, else PATH."""
+    env = (os.environ.get("AGY_BRIDGE_SIDECAR") or "").strip()
+    if env:
+        return env if os.path.isfile(env) and os.access(env, os.X_OK) else None
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sidecar", _SIDECAR_NAME)
+    if os.path.isfile(local) and os.access(local, os.X_OK):
+        return local
+    return shutil.which(_SIDECAR_NAME)
+
+
+def _read_exact(f, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = f.read(n - len(buf))
+        if not chunk:
+            raise _SidecarUnavailable("sidecar stream closed")
+        buf += chunk
+    return buf
+
+
+def _frame_write(f, obj):
+    raw = json.dumps(obj).encode()
+    f.write(struct.pack(">I", len(raw)) + raw)
+    f.flush()
+
+
+def _frame_read(f):
+    """One length-prefixed frame; b"" is the end-of-stream frame."""
+    n = struct.unpack(">I", _read_exact(f, 4))[0]
+    return _read_exact(f, n) if n else b""
+
+
+def _sidecar_spawn():
+    global _SIDECAR_PROC
+    proc = _SIDECAR_PROC
+    if proc is None or proc.poll() is not None:
+        proc = _SIDECAR_PROC = subprocess.Popen(
+            [_sidecar_path()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL)
+    return proc
+
+
+def _sidecar_abort():
+    """Kill the shared process and drop the lock. Caller holds the lock."""
+    global _SIDECAR_PROC
+    proc, _SIDECAR_PROC = _SIDECAR_PROC, None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    _SIDECAR_LOCK.release()
+
+
+def _sidecar_warn(msg):
+    global _SIDECAR_WARNED
+    if not _SIDECAR_WARNED:
+        _SIDECAR_WARNED = True
+        logerr(f"go transport unavailable, using http fallback: {msg}")
+
+
+class _SidecarResponse:
+    """File-like adapter over the sidecar's framed stdout stream (read1/read/close)."""
+
+    def __init__(self, proc, status, headers):
+        self._proc = proc
+        self._buf = bytearray()
+        self._eof = False
+        self._released = False
+        self.status = status
+        self.reason = ""
+        self.headers = headers
+
+    def _release(self, kill=False):
+        if self._released:
+            return
+        self._released = True
+        if kill:
+            _sidecar_abort()
+        else:
+            _SIDECAR_LOCK.release()
+
+    def _fill(self):
+        try:
+            frame = _frame_read(self._proc.stdout)
+        except _SidecarUnavailable:
+            self._release(kill=True)
+            raise
+        if not frame:
+            self._eof = True
+            self._release()
+            return
+        self._buf.extend(frame)
+
+    def read1(self, n=65536):
+        while not self._buf and not self._eof:
+            self._fill()
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def read(self, n=-1):
+        while not self._eof:
+            self._fill()
+        out = bytes(self._buf)
+        self._buf.clear()
+        return out
+
+    def close(self):
+        # Abandoning mid-body leaves unread frames in the shared pipe, so retire
+        # the process instead of reusing it. shortcut: one request in flight per
+        # process (main.go is sequential); upgrade to a pool for concurrent go streams.
+        if not self._released:
+            self._release(kill=not self._eof)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+def _go_stream(path, body_bytes, headers, timeout):
+    """One streaming POST through the Go sidecar (protocol: sidecar/README.md)."""
+    _SIDECAR_LOCK.acquire()
+    try:
+        proc = _sidecar_spawn()
+    except OSError as e:
+        _sidecar_abort()
+        raise _SidecarUnavailable(f"sidecar failed to start: {e}") from e
+    try:
+        _frame_write(proc.stdin, {
+            "id": 1,
+            "url": f"https://{HOST}{path}",
+            "method": "POST",
+            "headers": [[k, v] for k, v in headers.items()],
+            "body_b64": base64.b64encode(body_bytes or b"").decode(),
+            "timeout_ms": int(timeout * 1000),
+        })
+        meta = json.loads(_frame_read(proc.stdout) or b"{}")
+    except Exception as e:
+        _sidecar_abort()
+        raise RuntimeError(f"sidecar protocol failure: {e}") from e
+    if meta.get("type") != "head":
+        # Error frame before headers; the process itself is still healthy.
+        _SIDECAR_LOCK.release()
+        raise RuntimeError("sidecar: " + str(meta.get("message") or "no head frame"))
+    status = int(meta.get("status") or 0)
+    msg = http.client.HTTPMessage()
+    for k, v in meta.get("headers") or []:
+        msg[k] = v
+    if status >= 400:
+        raw = bytearray()
+        try:
+            while True:
+                frame = _frame_read(proc.stdout)
+                if not frame:
+                    break
+                raw.extend(frame)
+        except _SidecarUnavailable:
+            pass
+        finally:
+            _SIDECAR_LOCK.release()
+        raise urllib.error.HTTPError(f"https://{HOST}{path}", status, "", msg, io.BytesIO(bytes(raw)))
+    return _SidecarResponse(proc, status, msg)
+
+
+def _load_go_order_patch():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "docs", "re", "transport-probes", "go_order_http2.py")
+    spec = importlib.util.spec_from_file_location("agy_go_order_http2", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("go_order_http2.py not importable")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _ensure_h2_go_order():
+    """Install the Go header-order patch at most once; returns go-order/stock/rejected."""
+    global _H2_ORDER_STATE
+    if not _H2_GO_ORDER:
+        return "stock"
+    if _H2_ORDER_STATE is None:
+        try:
+            _load_go_order_patch().install()
+            import httpcore
+            logerr(f"h2 go-order patch bound to httpcore {httpcore.__version__}")
+            _H2_ORDER_STATE = "go-order"
+        except Exception as e:
+            logerr(f"h2 go-order patch rejected, stock order kept: {e}")
+            _H2_ORDER_STATE = "rejected"
+    return _H2_ORDER_STATE
+
+
 def _cloud_stream(path, body_bytes, headers=None, timeout=180):
     body_bytes, hdrs = _maybe_gzip(body_bytes, headers)
-    if _effective_http_mode() in ("h2", "2"):
+    mode = _effective_http_mode()
+    if mode == "go":
+        try:
+            return _go_stream(path, body_bytes, hdrs, timeout)
+        except _SidecarUnavailable as e:
+            _sidecar_warn(str(e))
+            mode = "h2" if _http2_available() else "1.1"
+    elif _HTTP_MODE == "go":
+        _sidecar_warn("agy-sidecar not found")
+    if mode in ("h2", "2"):
         try:
             return _h2_stream(path, body_bytes, hdrs, timeout)
         except Exception as e:
@@ -1323,7 +1545,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get("AGY_BRIDGE_PROJECT", "").strip():
                 project = os.environ["AGY_BRIDGE_PROJECT"].strip()
                 project_source = "env"
-            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "http_mode": _effective_http_mode(), "token_source": token_source(), "identity": {"ua": UA, "project": project, "project_source": project_source}})
+            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "http_mode": _effective_http_mode(), "transport": _effective_http_mode(), "h2_go_order": _H2_GO_ORDER, "token_source": token_source(), "identity": {"ua": UA, "project": project, "project_source": project_source}})
         elif self.path == "/v1/models":
             with _MODELS_LOCK:
                 models = list(MODELS)

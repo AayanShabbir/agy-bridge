@@ -18,9 +18,9 @@ OpenAI-style client can talk to it.
 
 - Python 3.9 or newer (tested with Python 3.12.13; the test suite also runs on 3.9.6).
 - Standard library only for the default HTTP/1.1 path. The upstream transport
-  defaults to `AGY_BRIDGE_HTTP=auto`, which uses HTTP/2 when the optional
+  defaults to `AGY_BRIDGE_TRANSPORT=auto`, which uses HTTP/2 when the optional
   `httpx[http2]` dependency is installed and silently falls back to HTTP/1.1
-  when it is not (see `requirements.txt`).
+  when it is not (see `requirements.txt` and the Transport section).
 - A Google account that already has a CloudCode-backed refresh token on the machine
   (see Setup, step 2).
 
@@ -142,7 +142,9 @@ them there (inbound host metadata, response-only reads, or other request legs).
 | `AGY_BRIDGE_TOKEN_FILE` | `~/.gemini/jetski-standalone-oauth-token` | Pin one refresh-token file; when set, no account fallback and it outranks `AGY_BRIDGE_TOKEN_SOURCE`. |
 | `AGY_BRIDGE_TOKEN_SOURCE` | `file` | `keychain` reads the app's unified refresh token from the macOS Keychain (`gemini` / `antigravity-unified`) and skips the `~/.gemini` fallbacks. |
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
-| `AGY_BRIDGE_HTTP` | `auto` | Upstream HTTP mode: `auto` (h2 when `httpx[http2]` is installed, else 1.1), `h2` (httpx HTTP/2, fails loudly without httpx), or `1.1` (stdlib only). `/health` reports the effective mode as `http_mode`. |
+| `AGY_BRIDGE_TRANSPORT` | `auto` | Upstream transport: `auto` (h2 when `httpx[http2]` is installed, else 1.1), `h2`, `1.1`, or `go` (opt-in Go sidecar, falls back to `auto` with one warning when the binary is missing). `AGY_BRIDGE_HTTP` is still read as a fallback. `/health` reports the effective value as `transport` (and `http_mode`). See Transport. |
+| `AGY_BRIDGE_SIDECAR` | unset | Path to the `agy-sidecar` binary for `AGY_BRIDGE_TRANSPORT=go`. Falls back to `sidecar/agy-sidecar` next to the repo, then `agy-sidecar` on `PATH`. |
+| `AGY_BRIDGE_H2_GO_ORDER` | `0` | `1` applies the httpcore patch that makes httpx emit Go's h2 pseudo-header order (`:authority,:method,:path,:scheme`, `accept-encoding` last). Guarded against httpcore drift; a rejected guard logs one warning and keeps stock order. |
 | `AGY_BRIDGE_QUOTA_HEADER` | on | `0` (also `false`/`no`/`off`) suppresses `X-Goog-User-Project` for an owned project. On by default because the app sends that header whenever a project resolves; known risk: it can 403 with `SERVICE_DISABLED` when the project is not enabled for the API, so the env var is the escape hatch. |
 | `AGY_BRIDGE_REQUEST_REASON` | unset | Sent verbatim as `X-Goog-Request-Reason`. Off by default because the app's value rule for it is still unresolved. |
 | `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
@@ -158,6 +160,63 @@ them there (inbound host metadata, response-only reads, or other request legs).
 
 Diagnostic dumps are off unless you create the file `DUMPS_ON` inside
 `AGY_BRIDGE_HOME`. The dumps can contain your prompts, so keep them private.
+
+## Transport
+
+`AGY_BRIDGE_TRANSPORT` picks how the bridge talks to the upstream endpoint:
+
+| Value | Path |
+| --- | --- |
+| `auto` (default) | HTTP/2 through httpx when `httpx[http2]` is installed, else the stdlib HTTP/1.1 pool. Unchanged by the `go` work: `auto` never selects the sidecar. |
+| `h2` | httpx HTTP/2 only. Fails loudly if httpx is missing. |
+| `1.1` | stdlib `http.client` pool only. |
+| `go` | The Go sidecar. Opt-in even when the binary exists. |
+
+### Go sidecar (`AGY_BRIDGE_TRANSPORT=go`)
+
+`sidecar/` is a stdlib-only Go process that performs the upstream call and
+streams the body back over a framed stdin/stdout protocol (see
+`sidecar/README.md`). It exists because a Go `crypto/tls` ClientHello is not
+reachable from Python: measured on this machine, the sidecar's ClientHello is
+byte-identical to a local Go reference (`d051f60c…`, 0 differing bytes) while
+httpx/OpenSSL differs.
+
+Build it once:
+
+```sh
+bash sidecar/build.sh          # CGO_ENABLED=0, prints the Go version, writes sidecar/agy-sidecar
+./sidecar/agy-sidecar -version # prints the toolchain the binary was built with
+```
+
+Discovery order: `AGY_BRIDGE_SIDECAR`, then `sidecar/agy-sidecar` next to the
+repo, then `agy-sidecar` on `PATH`. The binary is gitignored; nothing in the
+Python package requires Go.
+
+If the binary is missing or cannot start, the bridge logs one line and serves
+that request over the `auto` path. It does not crash, and it does not silently
+retry a started sidecar over another transport.
+
+**What `go` mode does not prove.** The sidecar's fingerprint matches the local
+Go reference measured on this machine. The app's own ClientHello was never
+captured, so parity with the app is unproven; the app family is built with Go
+1.28, and a 1.27.1 build differs measurably from 1.28 (`docs/re/sidecar.md`).
+That is why `go` is not the default.
+
+### Go header order (`AGY_BRIDGE_H2_GO_ORDER=1`)
+
+The flag applies `docs/re/transport-probes/go_order_http2.py` before the first
+httpx request, so the h2 client sends `:authority,:method,:path,:scheme` with
+`accept-encoding` last, like Go. The patch is guarded: if httpcore's private
+`_send_request_headers` no longer looks as expected, it logs one warning and
+leaves stock order in place. Only the sync client is patched (the bridge is
+sync). Go randomizes regular-header order per request (4 rotations in 20 runs),
+so pseudo-header order is the only stable signal.
+
+`/health` reports the effective path as `transport` (`go`/`h2`/`1.1`) and the
+flag as `h2_go_order`.
+
+The HTTP/1.1 path adds `Connection: keep-alive` (Python's `http.client` does),
+which Go's client does not send on h2. It is a known delta and is not stripped.
 
 ## Using it from a client
 
