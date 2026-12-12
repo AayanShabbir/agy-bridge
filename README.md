@@ -99,9 +99,11 @@ archives contain the runnable modules.
 
 4. **Choose the project.** Set `AGY_BRIDGE_PROJECT` to a GCP project owned by
    the account (for example one returned by the app's `SearchGcpProjects`).
-   The bridge puts it in the request body and does **not** send
-   `X-Goog-User-Project`. Do not use `aicode-consumers`: it is a shared
-   free-tier project and returns `USER_PROJECT_DENIED`.
+   The bridge puts it in the request body and also sends it as
+   `X-Goog-User-Project`, which is what the app does whenever a project
+   resolves. Do not use `aicode-consumers`: it is a shared free-tier project
+   and returns `USER_PROJECT_DENIED`. If the header returns
+   `403 SERVICE_DISABLED` on your project, set `AGY_BRIDGE_QUOTA_HEADER=0`.
 
 5. **Run the bridge.**
 
@@ -110,6 +112,26 @@ archives contain the runnable modules.
    ```
 
    It listens on `127.0.0.1:8794` by default.
+
+## Upstream headers
+
+The bridge sends exactly the fixed header names the app writes on the consumer
+CCPA path (`docs/re/ccpa-headers.md`), and nothing else:
+
+| Header | When it is sent |
+| --- | --- |
+| `Authorization` | always, `Bearer <access token>` |
+| `User-Agent` | always (app-shaped `antigravity/hub/…`) |
+| `Content-Type` | always, `application/json` with no charset |
+| `X-Aicode-Account-Track` | when non-empty; `consumer` by default |
+| `X-Goog-User-Project` | when a project resolves and is not `aicode-consumers`; `AGY_BRIDGE_QUOTA_HEADER=0` suppresses it |
+| `X-Goog-Request-Reason` | only when `AGY_BRIDGE_REQUEST_REASON` is set, value verbatim |
+
+`Accept`, `x-host-ide-version`, `x-host-browser-enabled`,
+`X-Aicode-Trajectory-Id`, `X-Aicode-Request-Id` and
+`X-Cloudaicompanion-Trace-Id` are never on this path: the app does not write
+them there (inbound host metadata, response-only reads, or other request legs).
+`AGY_BRIDGE_EXTRA_HEADERS` is the only way to send any of them.
 
 ## Configuration
 
@@ -121,11 +143,12 @@ archives contain the runnable modules.
 | `AGY_BRIDGE_TOKEN_SOURCE` | `file` | `keychain` reads the app's unified refresh token from the macOS Keychain (`gemini` / `antigravity-unified`) and skips the `~/.gemini` fallbacks. |
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
 | `AGY_BRIDGE_HTTP` | `auto` | Upstream HTTP mode: `auto` (h2 when `httpx[http2]` is installed, else 1.1), `h2` (httpx HTTP/2, fails loudly without httpx), or `1.1` (stdlib only). `/health` reports the effective mode as `http_mode`. |
-| `AGY_BRIDGE_QUOTA_HEADER` | `0` | `1` sends `X-Goog-User-Project` for an owned project. Off by default; it can 403 with `SERVICE_DISABLED`. |
+| `AGY_BRIDGE_QUOTA_HEADER` | on | `0` (also `false`/`no`/`off`) suppresses `X-Goog-User-Project` for an owned project. On by default because the app sends that header whenever a project resolves; known risk: it can 403 with `SERVICE_DISABLED` when the project is not enabled for the API, so the env var is the escape hatch. |
+| `AGY_BRIDGE_REQUEST_REASON` | unset | Sent verbatim as `X-Goog-Request-Reason`. Off by default because the app's value rule for it is still unresolved. |
 | `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
 | `AGY_BRIDGE_APP_VERSION` | `2.40.0` | Version used in the default `User-Agent`. |
 | `AGY_BRIDGE_BUILD` | `5902526466359296` | Build suffix used in the default `User-Agent`. |
-| `AGY_BRIDGE_EXTRA_HEADERS` | unset | JSON object of app header name to value for the runtime-only headers (`X-Aicode-Account-Track`, `x-goog-sherlog-Link`, `X-Goog-Ext-525006001-bin`, `X-Vertex-AI-*`, `goog-originating-*`, `X-Jetski-*`). Malformed JSON is ignored with one log line; `Authorization` is dropped. |
+| `AGY_BRIDGE_EXTRA_HEADERS` | unset | JSON object of app header name to value for the runtime-only headers (`X-Aicode-Account-Track`, `x-goog-sherlog-Link`, `X-Goog-Ext-525006001-bin`, `X-Vertex-AI-*`, `goog-originating-*`, `X-Jetski-*`), and the only way to emit `Accept`, `x-host-ide-version`, `x-host-browser-enabled`, `X-Aicode-Request-Id`, `X-Aicode-Trajectory-Id`, or `X-Cloudaicompanion-Trace-Id`. Malformed JSON is ignored with one log line; `Authorization` is dropped. |
 | `AGY_BRIDGE_ACCOUNT_TRACK` | `consumer` | Value for `X-Aicode-Account-Track`. The app sends `consumer` on the Hub path (`business` only when the auth scope is `gcp`/`adc`). Set empty to drop the header entirely. |
 | `AGY_BRIDGE_VERTEX_HEADERS` | `0` | Vertex/Claude path only. `1` sends `X-Vertex-AI-Labels` (Anthropic-on-Vertex only) and `X-Goog-Ext-525006001-bin` headers, byte-exact to the app. Off by default: a Gemini turn must not carry them. |
 | `AGY_BRIDGE_BAIC` | `0` | `1` sends `X-Aicode-Prompt-Id` and the body `userPromptId`. The app does this only on the `business_licensed_enterprise` (BAIC) leg; a consumer Gemini turn uses the default CCPA path and sends neither. |

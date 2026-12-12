@@ -19,6 +19,18 @@ PROMPT_ID_PREFIX = "antigravity/baic/prompt_id/v1"
 LABEL_PRODUCT_ID = "48c6cd67-05ce-4112-a170-ad8e0c7c136c"
 LABEL_SERVICE_ID = "a153-a454-6272"
 
+# Headers that are provably not on the app's consumer CCPA path
+# (docs/re/ccpa-headers.md §5). They are never in the default set; the
+# AGY_BRIDGE_EXTRA_HEADERS allowlist is the only way to emit one.
+NEVER_SENT = (
+    "Accept",  # SSE Accept literals belong to the mcp/interactions packages
+    "x-host-ide-version",  # inbound gRPC metadata from the host
+    "x-host-browser-enabled",  # inbound gRPC metadata from the host
+    "X-Aicode-Trajectory-Id",  # BAIC/AICode/Vertex legs only
+    "X-Aicode-Request-Id",  # never originated here; metadata passthrough only
+    "X-Cloudaicompanion-Trace-Id",  # response-only
+)
+
 # Runtime-computed app headers. Values are only sent when the operator supplies
 # them in AGY_BRIDGE_EXTRA_HEADERS; nothing here is guessed.
 EXTRA_HEADERS = (
@@ -32,11 +44,11 @@ EXTRA_HEADERS = (
     "X-Jetski-Via-Remote-Control",
     "X-Jetski-Remote-Control-Transport",
     "X-Jetski-Remote-Control-User-Agent",
-)
+) + NEVER_SENT
 
 
 def app_version(env=None):
-    """The app version used in the UA, also reported as x-host-ide-version."""
+    """The app version used in the UA (also the value of the never-sent x-host-ide-version)."""
     env = os.environ if env is None else env
     return (env.get("AGY_BRIDGE_APP_VERSION") or DEFAULT_APP_VERSION).strip()
 
@@ -150,25 +162,27 @@ def prompt_id(trajectory_id, execution_id):
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
-def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory=None, ua=None,
-            browser_enabled="true", env=None):
-    """Build the upstream header set. Unknown values are omitted, not guessed."""
+def _quota_header_enabled(env):
+    """X-Goog-User-Project is on by default; AGY_BRIDGE_QUOTA_HEADER=0 is the escape hatch."""
+    return (env.get("AGY_BRIDGE_QUOTA_HEADER") or "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory=None, ua=None, env=None):
+    """Build the upstream header set: the fixed names the app writes on the CCPA path.
+
+    req_id, prompt_id_value and trajectory stay accepted for the body-building
+    call sites; they are deliberately not emitted as headers.
+    """
     env = os.environ if env is None else env
     h = {
         "Authorization": f"Bearer {access_token}",
         "User-Agent": ua or user_agent(env),
         "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "X-Cloudaicompanion-Trace-Id": trace_id(),
-        "x-host-ide-version": app_version(env),
-        "x-host-browser-enabled": browser_enabled,
     }
-    if req_id:
-        h["X-Aicode-Request-Id"] = str(req_id)
     if prompt_id_value is not None:
+        # BAIC leg only (AGY_BRIDGE_BAIC); a consumer Gemini turn sends neither
+        # the header nor the body userPromptId.
         h["X-Aicode-Prompt-Id"] = prompt_id_value
-    if trajectory:
-        h["X-Aicode-Trajectory-Id"] = str(trajectory)
     track = account_track(env)
     if track:
         h["X-Aicode-Account-Track"] = track
@@ -181,11 +195,13 @@ def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory
     if tier:
         h["X-Vertex-AI-LLM-Shared-Request-Type"] = tier
     h.update(_extra_headers(env))
-    # Opt-in only: live testing showed body-only project works and this header can
-    # trigger SERVICE_DISABLED. Enable with AGY_BRIDGE_QUOTA_HEADER=1.
-    if (project and project != "aicode-consumers"
-            and env.get("AGY_BRIDGE_QUOTA_HEADER", "").strip().lower() in ("1", "true", "yes", "on")):
+    # The app sends it whenever a project resolves (non-empty, cloudcode-pa,
+    # consumer AI Code URL). Known risk: can 403 SERVICE_DISABLED.
+    if project and project != "aicode-consumers" and _quota_header_enabled(env):
         h["X-Goog-User-Project"] = str(project)
+    reason = env.get("AGY_BRIDGE_REQUEST_REASON") or ""
+    if reason:
+        h["X-Goog-Request-Reason"] = reason
     return h
 
 

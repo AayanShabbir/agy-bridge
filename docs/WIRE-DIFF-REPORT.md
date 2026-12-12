@@ -10,10 +10,30 @@ Evidence labels: `[OBS]` observed live or executed; `[CODE]` read from app binar
 
 ---
 
+> **Correction 2026-12-12 — the "13 missing headers" premise was wrong.**
+> `docs/re/ccpa-headers.md` resolves the write sites. On the consumer CCPA path the app writes **6 fixed header
+> names** plus one per-request passthrough map (`ccpahttp.(*Transport).newPostRequest` 0x101671240 and
+> `(*CodeAssistClient).setHeaders` 0x101d38ef0). Most names this report listed as "missing" are not request
+> headers on this path at all:
+>
+> - **response-only** (read from the response, never written): `X-Cloudaicompanion-Trace-Id`, `X-Goog-Sherlog-Link`
+> - **inbound-only** (host → language_server gRPC metadata): `x-host-ide-version`, `x-host-browser-enabled`
+> - **Vertex-only**: `X-Vertex-AI-Labels`, `X-Vertex-AI-LLM-Shared-Request-Type`, `X-Goog-Ext-525006001-bin`
+> - **remote-control-only**: `X-Jetski-Via-Remote-Control`, `-Remote-Control-Transport`, `-Remote-Control-User-Agent`
+> - **other legs only**: `X-Aicode-Trajectory-Id` (BAIC/AICode/Vertex converters), `X-Aicode-Prompt-Id` (BAIC);
+>   `X-Aicode-Request-Id` is never originated here and appears only if the host put it in the turn metadata map
+>
+> The bridge now sends exactly those 6 names, 2 of them conditional (`X-Goog-User-Project`,
+> `X-Goog-Request-Reason`). The six it used to add on every request (`Accept`, `x-host-ide-version`,
+> `x-host-browser-enabled`, `X-Aicode-Trajectory-Id`, `X-Aicode-Request-Id`, `X-Cloudaicompanion-Trace-Id`) were
+> forgery signals, not parity, and are gone from the default path. Rows 10, 13, 17 and 18 below are superseded by
+> this note.
+
 ## 1. The two requests side by side
 
 ### 1.1 Bridge (exact, dumped from the running code)
 
+`[STALE]` The header list below predates the 2026-12-12 correction: six of those names are no longer sent.
 `[OBS]` Produced by calling `build_request()` + `identity.headers()` on `main` before the identifier fix. Current shapes: `X-Aicode-Request-Id` = `<convID>/<uuid4>`, `X-Aicode-Prompt-Id` = 32 lowercase hex, `X-Aicode-Trajectory-Id` = the conversation id verbatim, body `sessionId` = decimal FNV-1a-64 of that id, plus `X-Aicode-Account-Track: consumer`.
 
 ```http
@@ -94,16 +114,16 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 6 | User-Agent | `antigravity/hub/2.40.0 (…)` | same string | **identical, punctuation inferred** | — |
 | 7 | `X-Aicode-Request-Id` | `<convID>/<uuid4>` (`ccpa.ComputeRequestID` branch 1); `req_vrtx_*` is a server response id | `<convID>/<uuid4>` | **format matches the app's branch** | — |
 | 8 | `X-Aicode-Prompt-Id` | not sent by the app on this path; only the BAIC `business_licensed_enterprise` leg sets it (`docs/re/ids-and-body-2.md` §3) | not sent by default; `AGY_BRIDGE_BAIC=1` emits the same formula | **not sent by the app on this path; bridge gated off** | — |
-| 9 | `X-Aicode-Trajectory-Id` | raw `trajectory_id` metadata | the per-request conversation id, verbatim | **shape matches; value source differs** | conversation id generation is ours |
-| 10 | Trace id | `0x` + 16 hex | `0x` + 16 hex random | **format identical, value unrelated** | value only from capture |
+| 9 | `X-Aicode-Trajectory-Id` | **not a header on this path** (BAIC/AICode/Vertex only); the id rides in the body | body only; header not sent | **corrected 2026-12-12: header dropped** | — |
+| 10 | Trace id | **not a request header on this path** (response-only read) | not sent | **corrected 2026-12-12: header dropped from the bridge** | — |
 | 11 | `X-Aicode-Account-Track` | present, `consumer` (or `business` when scope ∈ {`gcp`,`adc`}) | `consumer` by default; `AGY_BRIDGE_ACCOUNT_TRACK` overrides, empty drops it | **matches** | — |
-| 12 | `X-Goog-User-Project` | present `[CODE]`, may be omitted per call `[INF]` | env-gated, off by default | **missing by default** | yes, opt-in exists |
-| 13 | `x-goog-sherlog-Link` | present | absent unless supplied | **missing** | need format |
+| 12 | `X-Goog-User-Project` | present `[CODE]` whenever a project resolves (cloudcode-pa host + consumer AI Code URL + non-empty project) | sent by default for an owned project; `AGY_BRIDGE_QUOTA_HEADER=0` drops it | **matches the conditional gate** | — |
+| 13 | `x-goog-sherlog-Link` | **not sent — response-only read** | not sent unless supplied | **no gap** | — |
 | 14 | `X-Goog-Ext-525006001-bin` | present (protobuf/binary ext) | byte-exact value behind `AGY_BRIDGE_VERTEX_HEADERS=1` | **reproducible, opt-in** (app's emit gate unresolved) | — |
 | 15 | `X-Vertex-AI-LLM-Shared-Request-Type`, `X-Vertex-AI-Labels` | present | labels byte-exact behind `AGY_BRIDGE_VERTEX_HEADERS=1`; tier sent only for `flex`/`priority` via `AGY_BRIDGE_SERVICE_TIER` | **reproducible, opt-in** (emit gates unresolved) | — |
 | 16 | `goog-originating-logical-product-id`, `goog-originating-service-id` | map entries inside `X-Vertex-AI-Labels`, not standalone headers | inside the same header value | **matches the proven form** | — |
-| 17 | `x-host-ide-version` | `2.40.0` | `2.40.0` | **identical** | — |
-| 18 | `x-host-browser-enabled` | present (`true`?) | `true` | **likely identical** | — |
+| 17 | `x-host-ide-version` | **not sent — inbound gRPC metadata only** | not sent | **no gap** (was a forgery signal) | — |
+| 18 | `x-host-browser-enabled` | **not sent — inbound gRPC metadata only** | not sent | **no gap** (was a forgery signal) | — |
 | 19 | Jetski trio | remote-control mode only | absent unless supplied | **correctly absent** | — |
 | 20 | `project` | `loadCodeAssist` result / tier-driven | `veta-507321` (env) | **different value, same field** | by project choice |
 | 21 | `requestType` | `"agent"` `[INF]` | `"agent"` | **likely identical** | — |
@@ -135,7 +155,7 @@ Ordered by how cheap the signal is to use:
 
 1. **`azp`/`aud` of the bearer token** — now matches (row 1–3).
 2. **`User-Agent`** — matches (row 6).
-3. **Header set completeness** — still distinguishable: the bridge omits `X-Aicode-Account-Track`, sherlog, extension, Vertex, originating-product, and (by default) `X-Goog-User-Project` (rows 11–16; for rows 13–16 the app's request-side use is itself unproven).
+3. **Header set** — now matches on the fixed names: the bridge sends the same 6 the app writes on this path (`docs/re/ccpa-headers.md`; the extras it used to add were never sent upstream). Values remain the open gap: `X-Goog-User-Project` and the account-track value depend on runtime state.
 4. **HTTP/2 + TLS fingerprint** — still distinguishable: HTTP/2 is now the default when httpx is installed, but the handshake is OpenSSL rather than Go `crypto/tls` and the h2 header order differs (rows 4–5).
 5. **Wrapper field set** — `userPromptId` is **not** sent on this path (row 22); `enabledCreditTypes` fills when the operator supplies it (row 23).
 6. **Identifier shapes** — partially distinguishable: prompt/trajectory ids have the wrong derivation even though they look plausible (rows 8–9).

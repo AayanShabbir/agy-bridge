@@ -36,29 +36,35 @@ class IdentityTests(unittest.TestCase):
             b"antigravity/baic/prompt_id/v1traj/exec-1").hexdigest()[:32])
         self.assertNotEqual(pid, identity.prompt_id("traj", "exec-2"))
 
-    def test_headers_carry_identity(self):
-        h = identity.headers("tok", "proj", "req-1", "pid-1", "sess-1", env={})
+    def test_default_header_set_is_exactly_the_app_set(self):
+        # docs/re/ccpa-headers.md §1: six fixed names, plus the two conditionals.
+        h = identity.headers("tok", "proj", env={})
+        self.assertEqual(sorted(h), sorted([
+            "Authorization", "User-Agent", "Content-Type",
+            "X-Aicode-Account-Track", "X-Goog-User-Project",
+        ]))
         self.assertEqual(h["Authorization"], "Bearer tok")
-        self.assertEqual(h["X-Aicode-Request-Id"], "req-1")
-        self.assertEqual(h["X-Aicode-Prompt-Id"], "pid-1")
-        self.assertEqual(h["X-Aicode-Trajectory-Id"], "sess-1")
-        self.assertNotIn("X-Goog-User-Project", h)
-        self.assertIn("text/event-stream", h["Accept"])
+        self.assertEqual(h["Content-Type"], "application/json")
         self.assertEqual(h["X-Aicode-Account-Track"], "consumer")
+        self.assertEqual(h["X-Goog-User-Project"], "proj")
 
-    def test_headers_carry_derivable_app_headers(self):
-        h = identity.headers("tok", "", env={})
-        self.assertRegex(h["X-Cloudaicompanion-Trace-Id"], r"^0x[0-9a-f]{16}$")
-        self.assertEqual(h["x-host-ide-version"], identity.DEFAULT_APP_VERSION)
-        self.assertEqual(h["x-host-browser-enabled"], "true")
+    def test_body_ids_are_not_emitted_as_headers(self):
+        h = identity.headers("tok", "proj", "req-1", "pid-1", "sess-1", env={})
+        for name in identity.NEVER_SENT:
+            self.assertNotIn(name, h)
+        self.assertEqual(h["X-Aicode-Prompt-Id"], "pid-1")
 
-    def test_ide_version_header_follows_ua_version(self):
+    def test_never_sent_headers_are_all_absent_by_default(self):
+        h = identity.headers("tok", "proj", "req-1", None, "sess-1", env={})
+        for name in ("Accept", "x-host-ide-version", "x-host-browser-enabled",
+                     "X-Aicode-Trajectory-Id", "X-Aicode-Request-Id",
+                     "X-Cloudaicompanion-Trace-Id"):
+            self.assertNotIn(name, h)
+
+    def test_app_version_only_shapes_the_ua(self):
         h = identity.headers("tok", "", env={"AGY_BRIDGE_APP_VERSION": "9.9.9"})
-        self.assertEqual(h["x-host-ide-version"], "9.9.9")
         self.assertIn("9.9.9", h["User-Agent"])
-
-    def test_browser_enabled_can_be_overridden(self):
-        self.assertEqual(identity.headers("tok", "", browser_enabled="false")["x-host-browser-enabled"], "false")
+        self.assertNotIn("x-host-ide-version", h)
 
     def test_trace_id_shape_and_freshness(self):
         a, b = identity.trace_id(), identity.trace_id()
@@ -152,12 +158,22 @@ class IdentityTests(unittest.TestCase):
         self.assertNotIn("X-Goog-User-Project", identity.headers("tok", "aicode-consumers"))
         self.assertNotIn("X-Goog-User-Project", identity.headers("tok", ""))
 
-    def test_user_project_header_opt_in(self):
-        os.environ["AGY_BRIDGE_QUOTA_HEADER"] = "1"
-        try:
-            self.assertEqual(identity.headers("tok", "proj")["X-Goog-User-Project"], "proj")
-        finally:
-            os.environ.pop("AGY_BRIDGE_QUOTA_HEADER", None)
+    def test_user_project_header_on_by_default_and_suppressible(self):
+        self.assertEqual(identity.headers("tok", "proj", env={})["X-Goog-User-Project"], "proj")
+        for off in ("0", "false", "no", "off"):
+            h = identity.headers("tok", "proj", env={"AGY_BRIDGE_QUOTA_HEADER": off})
+            self.assertNotIn("X-Goog-User-Project", h, off)
+
+    def test_request_reason_only_when_env_set(self):
+        self.assertNotIn("X-Goog-Request-Reason", identity.headers("tok", "", env={}))
+        h = identity.headers("tok", "", env={"AGY_BRIDGE_REQUEST_REASON": "user-next-step"})
+        self.assertEqual(h["X-Goog-Request-Reason"], "user-next-step")
+
+    def test_extra_headers_can_readd_any_never_sent_header(self):
+        extra = {name: f"v-{i}" for i, name in enumerate(identity.NEVER_SENT)}
+        h = identity.headers("tok", "", env={"AGY_BRIDGE_EXTRA_HEADERS": json.dumps(extra)})
+        for name, value in extra.items():
+            self.assertEqual(h[name], value)
 
     def test_headers_omit_unknown_values(self):
         h = identity.headers("tok", "", "", None, None)
@@ -165,6 +181,7 @@ class IdentityTests(unittest.TestCase):
         self.assertNotIn("X-Aicode-Request-Id", h)
         self.assertNotIn("X-Aicode-Prompt-Id", h)
         self.assertNotIn("X-Aicode-Trajectory-Id", h)
+        self.assertNotIn("X-Goog-Request-Reason", h)
 
     def test_parse_project_variants(self):
         self.assertEqual(identity.parse_project({"cloudaicompanionProject": "p"}), "p")

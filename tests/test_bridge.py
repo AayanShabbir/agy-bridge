@@ -1019,13 +1019,11 @@ class ChatCompletionBehaviorTests(unittest.TestCase):
         seen = self._capture_upstream({"AGY_BRIDGE_BAIC": "1"})
         pid = seen["headers"]["X-Aicode-Prompt-Id"]
         self.assertEqual(seen["body"]["userPromptId"], pid)
-        self.assertEqual(
-            pid,
-            bridge.identity.prompt_id(
-                seen["headers"]["X-Aicode-Trajectory-Id"],
-                seen["body"]["requestId"].rsplit("/", 1)[1],
-            ),
-        )
+        conv, uuid_part = seen["body"]["requestId"].rsplit("/", 1)
+        self.assertEqual(pid, bridge.identity.prompt_id(conv, uuid_part))
+        # The trajectory id rides in the body only; the app never sends the header here.
+        self.assertNotIn("X-Aicode-Trajectory-Id", seen["headers"])
+
 
 
 class Phase2ReliabilityTests(unittest.TestCase):
@@ -1506,16 +1504,57 @@ class DirectIdentityTests(unittest.TestCase):
             seen.update(headers or {})
             return "ok"
 
-        with mock.patch.object(bridge, "get_access_token", return_value="t"), \
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_QUOTA_HEADER": "1"}), \
+             mock.patch.object(bridge, "get_access_token", return_value="t"), \
              mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream):
             self.assertEqual(
                 bridge.call_upstream(b"{}", meta={"project": "p", "req_id": "r", "prompt_id": "pid", "trajectory": "s"}),
                 "ok",
             )
-        self.assertNotIn("X-Goog-User-Project", seen)
-        self.assertEqual(seen["X-Aicode-Request-Id"], "r")
-        self.assertEqual(seen["X-Aicode-Trajectory-Id"], "s")
+        self.assertEqual(seen["X-Goog-User-Project"], "p")
         self.assertEqual(seen["X-Aicode-Prompt-Id"], "pid")
+        for name in bridge.identity.NEVER_SENT:
+            self.assertNotIn(name, seen)
+
+    def _outbound_names(self, extra_env=None):
+        """Header names actually handed to the transport for one stream call."""
+        seen = {}
+
+        conn = mock.MagicMock()
+        conn.sock = None
+        resp = conn.getresponse.return_value
+        resp.status, resp.reason, resp.headers, resp.will_close = 200, "OK", {}, False
+        resp.read.return_value = b"{}"
+        resp.isclosed.return_value = True
+
+        def fake_pool_get(timeout):
+            return conn, False
+
+        env = {"AGY_BRIDGE_PROJECT": "proj-x", "AGY_BRIDGE_QUOTA_HEADER": "1"}
+        env.update(extra_env or {})
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(bridge, "get_access_token", return_value="t"), \
+             mock.patch.object(bridge, "_pool_get", side_effect=fake_pool_get), \
+             mock.patch.object(bridge, "_pool_put"):
+            bridge.call_upstream(b"{}", meta={"project": "proj-x"}).close()
+        return sorted(conn.request.call_args.kwargs["headers"])
+
+    def test_default_request_carries_exactly_the_app_header_set(self):
+        self.assertEqual(self._outbound_names(), [
+            "Accept-Encoding", "Authorization", "Connection", "Content-Type",
+            "User-Agent", "X-Aicode-Account-Track", "X-Goog-User-Project",
+        ])
+
+    def test_request_reason_and_extra_headers_are_the_only_additions(self):
+        names = self._outbound_names({
+            "AGY_BRIDGE_REQUEST_REASON": "user-next-step",
+            "AGY_BRIDGE_EXTRA_HEADERS": json.dumps({"X-Aicode-Request-Id": "r"}),
+        })
+        self.assertEqual(names, [
+            "Accept-Encoding", "Authorization", "Connection", "Content-Type",
+            "User-Agent", "X-Aicode-Account-Track", "X-Aicode-Request-Id",
+            "X-Goog-Request-Reason", "X-Goog-User-Project",
+        ])
 
     def test_429_retries_with_retry_after(self):
         calls = []
