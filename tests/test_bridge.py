@@ -464,6 +464,14 @@ class Phase1AndRound2Tests(unittest.TestCase):
             self.assertNotIn("Accept-Encoding", s_hdrs)
             self.assertEqual(gzip.decompress(s_body), raw)
 
+
+    def test_gzipped_upstream_json_is_unwrapped(self):
+        # We ask for gzip to match the app, so JSON responses can arrive compressed.
+        payload = {"models": {"gemini-4-neon-medium": {}}}
+        blob = gzip.compress(json.dumps(payload).encode())
+        self.assertEqual(bridge._maybe_gunzip(blob), json.dumps(payload).encode())
+        self.assertEqual(bridge._maybe_gunzip(b'{"a":1}'), b'{"a":1}')
+
     @staticmethod
     def _header_values(hdrs, name):
         return [v for k, v in dict(hdrs or {}).items() if k.lower() == name]

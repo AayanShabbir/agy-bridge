@@ -708,6 +708,16 @@ def _with_gzip_accept(hdrs):
     out["Accept-Encoding"] = "gzip"
     return out
 
+def _maybe_gunzip(data):
+    """We ask for gzip to look like the app, so we have to undo it ourselves:
+    Go only auto-decompresses when *it* added the header, and urllib never does."""
+    if data[:2] == b"\x1f\x8b":
+        try:
+            return gzip.decompress(data)
+        except Exception:
+            return data
+    return data
+
 def _cloud_request(method, path, body_bytes, headers, timeout):
     hdrs = _with_gzip_accept(headers)
     hdrs["Connection"] = "keep-alive"
@@ -738,7 +748,7 @@ def _cloud_post_raw(path, body_bytes, headers=None, timeout=30):
     body_bytes, hdrs = _maybe_gzip(body_bytes, headers)
     conn, resp = _cloud_request("POST", path, body_bytes, hdrs, timeout)
     try:
-        raw = resp.read()
+        raw = _maybe_gunzip(resp.read())
     except Exception:
         _pool_close(conn)
         raise
@@ -819,7 +829,7 @@ def _h2_stream(path, body_bytes, headers, timeout):
         req = client.build_request("POST", f"https://{HOST}{path}", content=body_bytes, headers=hdrs)
         resp = client.send(req, stream=True)
         if resp.status_code >= 400:
-            raw = resp.read()
+            raw = _maybe_gunzip(resp.read())
             status, reason, rh = resp.status_code, resp.reason_phrase, dict(resp.headers)
             resp.close()
             client.close()
@@ -1006,7 +1016,8 @@ def _go_stream(path, body_bytes, headers, timeout):
             pass
         finally:
             _SIDECAR_LOCK.release()
-        raise urllib.error.HTTPError(f"https://{HOST}{path}", status, "", msg, io.BytesIO(bytes(raw)))
+        raise urllib.error.HTTPError(f"https://{HOST}{path}", status, "", msg,
+                                     io.BytesIO(_maybe_gunzip(bytes(raw))))
     return _SidecarResponse(proc, status, msg)
 
 
@@ -1064,7 +1075,7 @@ def _cloud_stream(path, body_bytes, headers=None, timeout=180):
     conn, resp = _cloud_request("POST", path, body_bytes, hdrs, timeout)
     if resp.status >= 400:
         try:
-            raw = resp.read()
+            raw = _maybe_gunzip(resp.read())
         except Exception:
             raw = b""
             _pool_close(conn)

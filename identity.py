@@ -113,6 +113,10 @@ def labels(cascade, trajectory, step, model=""):
     """
     low = (model or "").lower()
     used_claude = "claude" in low
+    # Every label is a string on the wire (the app sends "241" and "true"): the
+    # field is a proto map<string,string>, and an int here is a 400.
+    def flag(b):
+        return "true" if b else "false"
     out = {
         "cascade_id": cascade,
         "root_cascade_id": cascade,
@@ -120,11 +124,11 @@ def labels(cascade, trajectory, step, model=""):
         "trajectory_source": TRAJECTORY_SOURCE,
         "request_id": f"{trajectory}-{step}",
         "last_execution_id": str(uuid.uuid4()),
-        "last_step_index": step,
+        "last_step_index": str(step),
         "inbound_edges": "[]",
-        "used_claude": used_claude,
-        "used_claude_conservative": used_claude,
-        "used_non_gemini_model": not low.startswith("gemini"),
+        "used_claude": flag(used_claude),
+        "used_claude_conservative": flag(used_claude),
+        "used_non_gemini_model": flag(not low.startswith("gemini")),
     }
     enum = MODEL_ENUMS.get(model)
     if enum:

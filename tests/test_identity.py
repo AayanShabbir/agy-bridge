@@ -225,3 +225,11 @@ class IdentityTests(unittest.TestCase):
             path = os.path.join(tmp, "project.json")
             identity.save_project_cache(path, "proj", "", ttl=-1)
             self.assertIsNone(identity.load_project_cache(path))
+
+    def test_labels_are_strings_on_the_wire(self):
+        # proto map<string,string>: an int or bool here is a 400 from the API.
+        lab = identity.labels("casc", "traj", 7, "gemini-4-neon-medium")
+        self.assertTrue(all(isinstance(v, str) for v in lab.values()), lab)
+        self.assertEqual(lab["last_step_index"], "7")
+        self.assertEqual(lab["used_claude"], "false")
+        self.assertEqual(lab["used_non_gemini_model"], "false")
