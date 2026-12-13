@@ -42,7 +42,9 @@ class _Captured(Exception):
 def _final_headers(funnel, hdrs):
     """Headers the transport would put on the wire, gzip-accept and Connection included."""
     h = dict(hdrs or {})
-    if funnel in ("_cloud_request", "_h2_stream"):
+    # All three transports end up sending gzip accept: http.client gets it from
+    # _with_gzip_accept, and Go's transport adds it when the header is absent.
+    if funnel in ("_cloud_request", "_h2_stream", "_go_stream"):
         h = bridge._with_gzip_accept(h)
     if funnel == "_cloud_request":
         h["Connection"] = "keep-alive"

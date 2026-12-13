@@ -578,9 +578,10 @@ def _http2_available():
 def _effective_http_mode():
     """Mode that will actually be attempted: auto resolves to h2 or 1.1, go to go when built."""
     if _HTTP_MODE == "auto":
-        # The app speaks HTTP/1.1 to CloudCode (docs/re/live-capture.md), so auto
-        # follows it; h2 remains reachable with AGY_BRIDGE_TRANSPORT=h2.
-        return "1.1"
+        # The app speaks HTTP/1.1 to CloudCode (docs/re/live-capture.md). Prefer the
+        # Go sidecar when it is built: its ClientHello is the app's minus ECH, and Go
+        # also gives the app's header order for free. Falls back to stdlib 1.1.
+        return "go" if _sidecar_path() else "1.1"
     if _HTTP_MODE == "go":
         return "go" if _sidecar_path() else ("h2" if _http2_available() else "1.1")
     return _HTTP_MODE

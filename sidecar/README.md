@@ -22,6 +22,11 @@ toolchain-dependent. A 1.28 toolchain (gotip) is closer to the app than the
 | Go 1.27.1 (`/opt/homebrew/bin/go`) | 1531 | `d051f60c82512f8f3089c3cfd4e707e35014eb9bb2217dc61b566c6eea57a388` |
 | Go 1.28-devel (gotip) | 1590 | `d7ac762d1f7ff1261d2adb4bf9abc612f867507bdf7b4c1f4f8e06fd70500aba` |
 
+The sidecar offers only `http/1.1` in ALPN (the app's CloudCode path never
+negotiates h2) and its ClientHello now matches the app's cipher and group lists
+exactly; the two remaining extension differences are measured in
+`docs/re/tls-parity.md`.
+
 Both reproduce Go's h2 pseudo-header order. No 1.28 release tarball exists
 (`go.dev/dl` stops at 1.27.x); gotip tracks master, not the 1.28-RC branch the
 app was built from. Details: `docs/re/sidecar.md`.

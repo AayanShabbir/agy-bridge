@@ -233,9 +233,11 @@ def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory
     body-building call sites.
     """
     env = os.environ if env is None else env
+    # Insertion order is the wire order for http.client; the app writes User-Agent
+    # before Authorization (docs/re/live-capture.md), so this dict starts that way.
     h = {
-        "Authorization": f"Bearer {access_token}",
         "User-Agent": ua or user_agent(env),
+        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
     }
     if prompt_id_value is not None:

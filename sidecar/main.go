@@ -95,13 +95,16 @@ func main() {
 		return
 	}
 
+	// The app offers only http/1.1 on the CloudCode path (live capture), so the
+	// sidecar must not offer h2: ALPN is part of the handshake fingerprint.
 	tr := &http.Transport{
-		ForceAttemptHTTP2:   true,
+		ForceAttemptHTTP2:   false,
 		MaxIdleConnsPerHost: 2,
 		TLSHandshakeTimeout: 10 * time.Second,
+		TLSClientConfig:     &tls.Config{NextProtos: []string{"http/1.1"}},
 	}
 	if *insecure {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		tr.TLSClientConfig.InsecureSkipVerify = true
 	}
 	client := &http.Client{Transport: tr}
 	out := os.Stdout

@@ -40,3 +40,5 @@ docs/re/transport-probes/output/
 docs/re/transport-probes/client_go_boring
 docs/re/transport-probes/client_go_plain
 docs/re/transport-probes/client_h2_go
+.hermes/
+AGY-BRIDGE-TOKEN-AUDIT.md

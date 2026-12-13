@@ -441,7 +441,8 @@ class Phase1AndRound2Tests(unittest.TestCase):
             captured.append((path, body_bytes, dict(headers)))
             return mock.MagicMock(), MockResp()
 
-        with mock.patch.object(bridge, "_cloud_request", side_effect=fake_cloud_request), \
+        with mock.patch.object(bridge, "_HTTP_MODE", "1.1"), \
+             mock.patch.object(bridge, "_cloud_request", side_effect=fake_cloud_request), \
              mock.patch.object(bridge, "_pool_put"):
             bridge._cloud_post("/small", {"k": 1, "arr": [1, 2]})
             _, small_body, small_hdrs = captured[-1]
@@ -1537,6 +1538,7 @@ class DirectIdentityTests(unittest.TestCase):
         env = {"AGY_BRIDGE_PROJECT": "proj-x", "AGY_BRIDGE_QUOTA_HEADER": "1"}
         env.update(extra_env or {})
         with mock.patch.dict(os.environ, env), \
+             mock.patch.object(bridge, "_HTTP_MODE", "1.1"), \
              mock.patch.object(bridge, "get_access_token", return_value="t"), \
              mock.patch.object(bridge, "_pool_get", side_effect=fake_pool_get), \
              mock.patch.object(bridge, "_pool_put"):
@@ -1781,12 +1783,22 @@ class WireParityTests(unittest.TestCase):
             reason = "OK"
             headers = {}
         with mock.patch.object(bridge, "_HTTP_MODE", "auto"), \
+             mock.patch.object(bridge, "_sidecar_path", return_value=None), \
              mock.patch.object(bridge, "_h2_stream", side_effect=RuntimeError("no h2")), \
              mock.patch.object(bridge, "_cloud_request", return_value=(object(), _Resp())):
             self.assertEqual(bridge._cloud_stream("/x", b"{}", {}).status, 200)
 
-    def test_auto_follows_the_app_and_picks_1_1(self):
+    def test_auto_prefers_the_sidecar_when_it_is_built(self):
+        # The sidecar's ClientHello is the closest match to the app's, so auto
+        # takes it whenever the binary is present.
         with mock.patch.object(bridge, "_HTTP_MODE", "auto"), \
+             mock.patch.object(bridge, "_sidecar_path", return_value="/x/agy-sidecar"), \
+             mock.patch.object(bridge, "_http2_available", return_value=True):
+            self.assertEqual(bridge._effective_http_mode(), "go")
+
+    def test_auto_falls_back_to_1_1_without_the_sidecar(self):
+        with mock.patch.object(bridge, "_HTTP_MODE", "auto"), \
+             mock.patch.object(bridge, "_sidecar_path", return_value=None), \
              mock.patch.object(bridge, "_http2_available", return_value=True):
             self.assertEqual(bridge._effective_http_mode(), "1.1")
 
@@ -1796,6 +1808,7 @@ class WireParityTests(unittest.TestCase):
             reason = "OK"
             headers = {}
         with mock.patch.object(bridge, "_HTTP_MODE", "auto"), \
+             mock.patch.object(bridge, "_sidecar_path", return_value=None), \
              mock.patch.object(bridge, "_http2_available", return_value=False), \
              mock.patch.object(bridge, "_h2_stream", side_effect=AssertionError("h2 attempted")), \
              mock.patch.object(bridge, "_cloud_request", return_value=(object(), _Resp())):
