@@ -101,12 +101,12 @@ def capture(name, env):
             old_sidecar = bridge._sidecar_path
             bridge._sidecar_path = lambda: "/bin/true"  # slot check only, never spawned
         baic = (os.environ.get("AGY_BRIDGE_BAIC") or "").strip().lower() in ("1", "true", "yes", "on")
-        rid = identity.request_id(CONV)
-        prompt_id = identity.prompt_id(CONV, EXEC_ID) if baic else None
-        body = bridge.build_request(MODEL, MESSAGES, TOOLS, None, True, rid,
+        # build_request derives the app-shaped ids from the conversation; nothing to pass in.
+        prompt_id = identity.prompt_id(identity.conversation_ids(CONV)[1], EXEC_ID) if baic else None
+        body = bridge.build_request(MODEL, MESSAGES, TOOLS, None, True, None,
                                     params={}, project=PROJECT,
                                     user_prompt_id=prompt_id, conversation_id=CONV)
-        hdrs = identity.headers(TOKEN, PROJECT, rid,
+        hdrs = identity.headers(TOKEN, PROJECT, None,
                                 prompt_id_value=prompt_id, trajectory=CONV)
         body_bytes = json.dumps(body, separators=(",", ":")).encode()
         for f in FUNNELS:
@@ -143,6 +143,8 @@ def _observations(rec):
         "generationConfig": gc,
         "identifiers": {
             "request_id": body.get("requestId"),
+            "request.labels": req.get("labels"),
+            "generationConfig": gc,
             "session_id_value": req.get("sessionId"),
             "prompt_id": hdrs.get("X-Aicode-Prompt-Id"),
         },

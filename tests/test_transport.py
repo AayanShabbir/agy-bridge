@@ -164,7 +164,7 @@ class TestH2GoOrder(unittest.TestCase):
 
     def test_effective_only_on_h2(self):
         with mock.patch.object(bridge, "_H2_GO_ORDER", True):
-            for mode, expected in (("h2", True), ("auto", True), ("go", False), ("1.1", False)):
+            for mode, expected in (("h2", True), ("auto", False), ("go", False), ("1.1", False)):
                 with mock.patch.object(bridge, "_HTTP_MODE", mode), \
                      mock.patch.object(bridge, "_http2_available", return_value=True), \
                      mock.patch.object(bridge, "_sidecar_path", return_value="/bin/true"):

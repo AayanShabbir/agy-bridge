@@ -41,25 +41,21 @@ class IdentityTests(unittest.TestCase):
         # and the request_id the app injects from the request's own id.
         h = identity.headers("tok", "proj", "conv-1/req-1", env={})
         self.assertEqual(sorted(h), sorted([
-            "Authorization", "User-Agent", "Content-Type", "Request_id",
+            "Authorization", "User-Agent", "Content-Type",
             "X-Aicode-Account-Track", "X-Goog-User-Project",
         ]))
         self.assertEqual(h["Authorization"], "Bearer tok")
         self.assertEqual(h["Content-Type"], "application/json")
         self.assertEqual(h["X-Aicode-Account-Track"], "consumer")
         self.assertEqual(h["X-Goog-User-Project"], "proj")
-        self.assertEqual(h["Request_id"], "conv-1/req-1")
+        # Live capture: the app carries its request id in the body, never on the wire.
+        self.assertNotIn("Request_id", h)
 
-    def test_request_id_header_is_omitted_without_an_id(self):
-        for no_id in ("", None):
-            h = identity.headers("tok", "proj", no_id, env={})
+    def test_no_request_id_header_in_any_spelling(self):
+        for supplied in ("", None, "conv-1/req-1"):
+            h = identity.headers("tok", "proj", supplied, env={})
             self.assertNotIn("Request_id", h)
-
-    def test_request_id_key_is_the_canonical_mime_form(self):
-        # Go writes Request_id on the 1.1 wire; a lowercase key would be a different name.
-        h = identity.headers("tok", "proj", "conv-1/req-1", env={})
-        self.assertIn("Request_id", h)
-        self.assertNotIn("request_id", h)
+            self.assertNotIn("request_id", h)
 
     def test_body_ids_are_not_emitted_as_headers(self):
         h = identity.headers("tok", "proj", "req-1", "pid-1", "sess-1", env={})
@@ -118,13 +114,19 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(h["Authorization"], "Bearer tok")
         self.assertEqual(h["X-Aicode-Account-Track"], "track-1")
 
-    def test_request_id_is_conversation_slash_uuid(self):
+    def test_request_id_is_the_agents_five_part_shape(self):
+        # Measured: agent/<cascade>/<epoch_ms>/<trajectory>/<step> (docs/re/live-capture.md).
         rid = identity.request_id("conv-1")
-        conv, _, uuid_part = rid.partition("/")
-        self.assertEqual(conv, "conv-1")
-        self.assertRegex(uuid_part, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-        self.assertNotIn("req_vrtx_", rid)
-        self.assertNotEqual(rid, identity.request_id("conv-1"))
+        prefix, cascade, ms, trajectory, step = rid.split("/")
+        self.assertEqual(prefix, "agent")
+        uuid_re = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        self.assertRegex(cascade, uuid_re)
+        self.assertRegex(trajectory, uuid_re)
+        self.assertRegex(ms, r"^\d{13}$")
+        self.assertRegex(step, r"^\d+$")
+        # Same conversation keeps its cascade and trajectory; only the step moves.
+        self.assertEqual(identity.request_id("conv-1").split("/")[1], cascade)
+        self.assertNotEqual(identity.request_id("conv-1"), rid)
 
     def test_account_track_default_and_override(self):
         self.assertEqual(identity.account_track({}), "consumer")

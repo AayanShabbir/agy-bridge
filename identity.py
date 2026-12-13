@@ -67,13 +67,69 @@ def user_agent(env=None):
     return f"antigravity/hub/{version} (aidev_client; os_type=darwin; arch=arm64{suffix})"
 
 
-def request_id(conversation_id=None):
-    """App-shaped request id: `<conversation_id>/<uuid4>`.
+_CASCADE_CACHE = {}
+_CASCADE_CACHE_MAX = 256
 
-    Matches ccpa.ComputeRequestID's first branch. The `req_vrtx_` shape is a
-    server-generated response id and is never emitted here.
+# Model id -> the app's internal enum. Only the one pair a live capture showed;
+# an unknown model omits the label rather than guessing another model's enum.
+MODEL_ENUMS = {"gemini-4-neon-medium": "MODEL_PLACEHOLDER_M533"}
+TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"
+
+
+def conversation_ids(conversation_id):
+    """Per-conversation (cascade id, trajectory id, request counter).
+
+    The app keeps one cascade per conversation for its whole life and one
+    trajectory per client run, so both ids must stay stable while the counter
+    advances on each request. Bounded cache: oldest conversation is dropped.
     """
-    return f"{conversation_id or 'unknown'}/{uuid.uuid4()}"
+    key = conversation_id or ""
+    entry = _CASCADE_CACHE.get(key)
+    if entry is None:
+        if len(_CASCADE_CACHE) >= _CASCADE_CACHE_MAX:
+            _CASCADE_CACHE.pop(next(iter(_CASCADE_CACHE)))
+        entry = (str(uuid.uuid4()), str(uuid.uuid4()), 0)
+    cascade, trajectory, count = entry
+    _CASCADE_CACHE[key] = (cascade, trajectory, count + 1)
+    return cascade, trajectory, count + 1
+
+
+def request_id(conversation_id=None, cascade=None, trajectory=None, step=None):
+    """Body requestId: `agent/<cascade>/<epoch_ms>/<trajectory>/<step>`.
+
+    Measured from a live capture (docs/re/live-capture.md). The app sends no
+    request-id header at all; this value only ever travels inside the body.
+    """
+    if cascade is None or trajectory is None:
+        cascade, trajectory, step = conversation_ids(conversation_id)
+    return f"agent/{cascade}/{int(time.time() * 1000)}/{trajectory}/{step if step is not None else 0}"
+
+
+def labels(cascade, trajectory, step, model=""):
+    """request.labels: the twelve-key block the app attaches to every turn.
+
+    Values are derived, not copied. `inbound_edges` is the app's conversation
+    graph, which the bridge does not maintain, so it reports an empty edge list.
+    """
+    low = (model or "").lower()
+    used_claude = "claude" in low
+    out = {
+        "cascade_id": cascade,
+        "root_cascade_id": cascade,
+        "trajectory_id": trajectory,
+        "trajectory_source": TRAJECTORY_SOURCE,
+        "request_id": f"{trajectory}-{step}",
+        "last_execution_id": str(uuid.uuid4()),
+        "last_step_index": step,
+        "inbound_edges": "[]",
+        "used_claude": used_claude,
+        "used_claude_conservative": used_claude,
+        "used_non_gemini_model": not low.startswith("gemini"),
+    }
+    enum = MODEL_ENUMS.get(model)
+    if enum:
+        out["model_enum"] = enum
+    return out
 
 
 def trace_id():
@@ -90,10 +146,10 @@ def fnv1a64(text):
 
 
 def session_id(conversation_id):
-    """Body sessionId: signed decimal FNV-1a-64 of the conversation id.
+    """Body sessionId: signed decimal FNV-1a-64 of the cascade id.
 
-    The app hashes a string at requestOptions+0x60 whose identity (cascade vs
-    trajectory id) is unverified; this keeps the value opaque.
+    Verified against a live capture: fnv1a64(cascade_id) equalled the app's
+    sessionId exactly (docs/re/live-capture.md), so callers pass the cascade id.
     """
     h = fnv1a64(conversation_id)
     # strconv.FormatInt(int64(h), 10): same bits, so half of hashes print negative.
@@ -170,8 +226,9 @@ def _quota_header_enabled(env):
 def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory=None, ua=None, env=None):
     """Build the upstream header set: the fixed names the app writes on the CCPA path.
 
-    req_id becomes the `Request_id` header (Go canonicalises `request_id` that
-    way), the one snake_case name the app injects from the request's own id.
+    The app sends seven headers including Host and Content-Length and nothing
+    else; there is no request-id header (a live capture settled that), so
+    `req_id` is accepted for call-site compatibility and ignored.
     prompt_id_value and trajectory are body-only inputs kept for the
     body-building call sites.
     """
@@ -181,10 +238,6 @@ def headers(access_token, project, req_id=None, prompt_id_value=None, trajectory
         "User-Agent": ua or user_agent(env),
         "Content-Type": "application/json",
     }
-    if req_id:
-        # Same string as the body requestId by construction. Guarded like the app's
-        # `cbz x6` at 0x102ed6dfc: omitted when the id is empty.
-        h["Request_id"] = req_id
     if prompt_id_value is not None:
         # BAIC leg only (AGY_BRIDGE_BAIC); a consumer Gemini turn sends neither
         # the header nor the body userPromptId.

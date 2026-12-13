@@ -578,7 +578,9 @@ def _http2_available():
 def _effective_http_mode():
     """Mode that will actually be attempted: auto resolves to h2 or 1.1, go to go when built."""
     if _HTTP_MODE == "auto":
-        return "h2" if _http2_available() else "1.1"
+        # The app speaks HTTP/1.1 to CloudCode (docs/re/live-capture.md), so auto
+        # follows it; h2 remains reachable with AGY_BRIDGE_TRANSPORT=h2.
+        return "1.1"
     if _HTTP_MODE == "go":
         return "go" if _sidecar_path() else ("h2" if _http2_available() else "1.1")
     return _HTTP_MODE
@@ -1448,13 +1450,23 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
         gc["stopSequences"] = [stop]
     elif isinstance(stop, list) and stop:
         gc["stopSequences"] = [x for x in stop if isinstance(x, str)][:5]
+    upstream_model = MODEL_ALIASES.get(model, model)
+    # The app caps its own turns at 262144 output tokens (live capture). Only for
+    # Gemini: the value is the app's own, not a client budget, so it never
+    # truncates a caller's answer.
+    if upstream_model.startswith("gemini") and "maxOutputTokens" not in gc:
+        gc["maxOutputTokens"] = 262144
     request["generationConfig"] = gc
-    request["sessionId"] = identity.session_id(conversation_id or _conversation_id(params, messages))
+    conv = conversation_id or _conversation_id(params, messages)
+    cascade, trajectory, step = identity.conversation_ids(conv)
+    # sessionId is fnv1a64 of the cascade id, confirmed by computing the captured value.
+    request["sessionId"] = identity.session_id(cascade)
+    request["labels"] = identity.labels(cascade, trajectory, step, model=upstream_model)
     if continuation_token:
         request["continuationToken"] = str(continuation_token)
-    upstream_model = MODEL_ALIASES.get(model, model)
-    body = {"project": project or PROJECT, "requestId": request_id, "request": request,
-            "model": upstream_model, "userAgent": "antigravity", "requestType": "agent"}
+    body = {"project": project or PROJECT,
+            "requestId": request_id or identity.request_id(cascade=cascade, trajectory=trajectory, step=step),
+            "request": request, "model": upstream_model, "userAgent": "antigravity", "requestType": "agent"}
     if user_prompt_id:
         # BAIC leg only: the app writes this field on the business_licensed_enterprise
         # branch; the consumer CCPA path sends no prompt id at all.
@@ -1601,21 +1613,24 @@ class Handler(BaseHTTPRequestHandler):
         print(f"REQ {req_num} model={model} stream={stream}", flush=True)
         msgs = body.get("messages") or []
         conv = _conversation_id(body, msgs)
-        rid = identity.request_id(conv)
         # The app sets X-Aicode-Prompt-Id and derives prompt_id only on the BAIC leg
         # (model id business_licensed_enterprise); a consumer Gemini turn takes the
         # default CCPA branch and sends neither the header nor userPromptId.
         _baic = (os.environ.get("AGY_BRIDGE_BAIC") or "").strip().lower() in ("1", "true", "yes", "on")
-        # last_execution_id is unknown in the app; this turn's request uuid stands in.
-        prompt_id = identity.prompt_id(conv, rid.rsplit("/", 1)[1]) if _baic else None
         try:
             project = get_project()
             req = build_request(model, msgs, body.get("tools"),
-                                body.get("tool_choice"), stream, rid, params=body, project=project,
-                                user_prompt_id=prompt_id, conversation_id=conv)
+                                body.get("tool_choice"), stream, None, params=body, project=project,
+                                conversation_id=conv)
+            prompt_id = None
+            if _baic:
+                # The app hashes the trajectory id with this turn's execution id.
+                prompt_id = identity.prompt_id(req["request"]["labels"]["trajectory_id"],
+                                               req["request"]["labels"]["last_execution_id"])
+                req["userPromptId"] = prompt_id
             meta = {
                 "project": project,
-                "req_id": rid,
+                "req_id": req["requestId"],
                 "prompt_id": prompt_id,
                 "trajectory": conv,
             }
@@ -1651,7 +1666,7 @@ class Handler(BaseHTTPRequestHandler):
             if e.code == 400 and "thought_signature" in err:
                 try:
                     req2 = build_request(model, body.get("messages") or [], body.get("tools"),
-                                         body.get("tool_choice"), stream, rid, params=body,
+                                         body.get("tool_choice"), stream, None, params=body,
                                          project=project, user_prompt_id=prompt_id,
                                          conversation_id=conv)
                     _degrade_tool_parts(req2)
@@ -1699,7 +1714,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(502, {"error": {"message": f"upstream: {e}", "type": "upstream_error"}})
             return
 
-        cmpl_id = f"chatcmpl-{rid}"
+        cmpl_id = f"chatcmpl-{req['requestId']}"
         created = int(time.time())
         try:
             last_emit = time.monotonic()

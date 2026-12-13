@@ -81,7 +81,10 @@ Concrete reading of the ids:
 - `last_step_index` and the trailing `/199` of `requestId` differ by one because
   they are sampled at different points of the same turn.
 
-## Deltas against the bridge
+## Deltas against the bridge — as of the commit that applied them
+
+All six rows below are implemented in the bridge; the table records the diff that
+was closed rather than a to-do list.
 
 | # | App | Bridge today | Action |
 |---|---|---|---|
@@ -92,6 +95,18 @@ Concrete reading of the ids:
 | 5 | `requestId` = `agent/<cascade>/<ms>/<trajectory>/<step>` | conv/uuid | rewrite |
 | 6 | `project` = `aicode-consumers` | same | keep |
 | 7 | HTTP/1.1 + `alt=sse` | `auto` prefers h2 | prefer 1.1 |
+
+Residual differences after the change, and why:
+
+- `labels.used_claude*` and `used_non_gemini_model` are per-request here, while
+  the app sets them from the whole conversation's history — a conversation that
+  never touched Claude differs. Deriving them from history would need per-cascade
+  state the bridge does not keep.
+- `labels.inbound_edges` is `"[]"`: the app sends the conversation's edge list.
+- `model_enum` exists only for the model the capture showed; other models omit it
+  rather than borrowing another model's enum.
+- `last_step_index` counts this process's requests for the conversation, so it
+  starts at 1 instead of continuing the app's numbering.
 
 Not captured, still open: values of `inbound_edges` (2.2 KB of graph state) and
 the 18 tool declarations, which are agent-session state rather than protocol.

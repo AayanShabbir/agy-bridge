@@ -26,11 +26,14 @@ class WireParityTests(unittest.TestCase):
                          [r["item"] for r in rows if r["verdict"] == "MISSING_IN_BRIDGE"])
         self.assertTrue(any(r["verdict"] == "UNVERIFIED" for r in rows))
 
-    def test_request_id_header_matches_body_request_id(self):
+    def test_request_id_travels_in_the_body_not_the_headers(self):
         rec = wire_diff.capture("default", {})
-        self.assertIn("Request_id", rec["headers"])
+        self.assertNotIn("Request_id", rec["headers"])
         self.assertNotIn("request_id", rec["headers"])
-        self.assertEqual(rec["headers"]["Request_id"], json.loads(rec["body"])["requestId"])
+        body = json.loads(rec["body"])
+        self.assertTrue(body["requestId"].startswith("agent/" + body["request"]["labels"]["cascade_id"]))
+        self.assertEqual(body["request"]["labels"]["request_id"].rsplit("-", 1)[0],
+                         body["request"]["labels"]["trajectory_id"])
 
 
 if __name__ == "__main__":

@@ -253,8 +253,9 @@ class RequestMappingTests(unittest.TestCase):
         self.assertEqual(gc["stopSequences"], ["END"])
 
     def test_max_tokens_is_not_forwarded(self):
+        # The client's budget is dropped; the app's own 262144 cap is what goes up.
         gc = self.build(params={"max_tokens": 10})["request"]["generationConfig"]
-        self.assertNotIn("maxOutputTokens", gc)
+        self.assertEqual(gc["maxOutputTokens"], 262144)
 
 
 class SanitizeTests(unittest.TestCase):
@@ -1017,10 +1018,13 @@ class ChatCompletionBehaviorTests(unittest.TestCase):
 
     def test_baic_turn_sends_matching_prompt_id_header_and_body_field(self):
         seen = self._capture_upstream({"AGY_BRIDGE_BAIC": "1"})
-        pid = seen["headers"]["X-Aicode-Prompt-Id"]
-        self.assertEqual(seen["body"]["userPromptId"], pid)
-        conv, uuid_part = seen["body"]["requestId"].rsplit("/", 1)
-        self.assertEqual(pid, bridge.identity.prompt_id(conv, uuid_part))
+        pid = seen["body"]["userPromptId"]
+        labels = seen["body"]["request"]["labels"]
+        self.assertEqual(pid, bridge.identity.prompt_id(labels["trajectory_id"],
+                                                        labels["last_execution_id"]))
+        # The request id lives in the body; the BAIC leg still adds its prompt-id header.
+        self.assertIn("X-Aicode-Prompt-Id", seen["headers"])
+        self.assertNotIn("Request_id", seen["headers"])
         # The trajectory id rides in the body only; the app never sends the header here.
         self.assertNotIn("X-Aicode-Trajectory-Id", seen["headers"])
 
@@ -1711,13 +1715,34 @@ class WireParityTests(unittest.TestCase):
         self.assertEqual(req["userPromptId"], pid)
         self.assertEqual(bridge.identity.headers("t", "p", prompt_id_value=pid)["X-Aicode-Prompt-Id"], pid)
 
-    def test_session_id_is_fnv_of_conversation_and_differs_from_trajectory(self):
+    def test_session_id_is_fnv_of_the_cascade_id(self):
         conv = "sess-trajectory-1"
         req = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
                                    "req_vrtx_s", conversation_id=conv)
-        self.assertEqual(req["request"]["sessionId"], bridge.identity.session_id(conv))
+        labels = req["request"]["labels"]
+        self.assertEqual(req["request"]["sessionId"], bridge.identity.session_id(labels["cascade_id"]))
         self.assertRegex(req["request"]["sessionId"], r"^-?\d+$")
-        self.assertNotEqual(req["request"]["sessionId"], conv)
+        self.assertNotEqual(labels["trajectory_id"], labels["cascade_id"])
+        # Stable for the life of the conversation.
+        again = bridge.build_request("gemini-4-hydrogen-high", self.MESSAGES, None, None, True,
+                                     "req_vrtx_t", conversation_id=conv)
+        self.assertEqual(again["request"]["sessionId"], req["request"]["sessionId"])
+
+    def test_labels_and_top_level_keys_match_the_captured_request(self):
+        # Key set taken verbatim from a live capture (docs/re/live-capture.md).
+        req = bridge.build_request("gemini-4-neon-medium", self.MESSAGES, None, None, False,
+                                   None, conversation_id="capture-1")
+        self.assertEqual(sorted(req), ["model", "project", "request", "requestId", "requestType", "userAgent"])
+        self.assertEqual(sorted(req["request"]["labels"]), sorted([
+            "cascade_id", "root_cascade_id", "trajectory_id", "trajectory_source", "request_id",
+            "last_execution_id", "last_step_index", "model_enum", "inbound_edges",
+            "used_claude", "used_claude_conservative", "used_non_gemini_model",
+        ]))
+        self.assertEqual(req["request"]["labels"]["model_enum"], "MODEL_PLACEHOLDER_M533")
+        self.assertEqual(req["request"]["generationConfig"]["maxOutputTokens"], 262144)
+        self.assertEqual(req["request"]["generationConfig"]["thinkingConfig"],
+                         {"includeThoughts": True, "thinkingLevel": "MEDIUM"})
+        self.assertTrue(req["requestId"].startswith("agent/" + req["request"]["labels"]["cascade_id"] + "/"))
 
     def test_session_id_renders_high_bit_hash_as_negative(self):
         # Go's strconv.FormatInt prints the same bits as a signed int64.
@@ -1760,10 +1785,10 @@ class WireParityTests(unittest.TestCase):
              mock.patch.object(bridge, "_cloud_request", return_value=(object(), _Resp())):
             self.assertEqual(bridge._cloud_stream("/x", b"{}", {}).status, 200)
 
-    def test_auto_reports_h2_when_httpx_available(self):
+    def test_auto_follows_the_app_and_picks_1_1(self):
         with mock.patch.object(bridge, "_HTTP_MODE", "auto"), \
              mock.patch.object(bridge, "_http2_available", return_value=True):
-            self.assertEqual(bridge._effective_http_mode(), "h2")
+            self.assertEqual(bridge._effective_http_mode(), "1.1")
 
     def test_auto_uses_1_1_without_httpx(self):
         class _Resp:
