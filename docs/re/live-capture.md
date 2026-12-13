@@ -1,0 +1,97 @@
+# Live capture — what the app actually sends (2026-12-12)
+
+Everything below is read off real requests, not inferred from the binary. This
+supersedes any earlier guess about the request body.
+
+## Method
+
+1. `mitmdump` on `127.0.0.1:8888` with `agy_capture_addon.py`, which records
+   header names/values and body key paths, redacts `authorization` / `cookie` /
+   `x-goog-api-key` to a length marker, and keeps short scalar values.
+2. mitmproxy's root added to the login keychain, `HTTPS_PROXY` set through
+   `launchctl` so GUI children inherit it, app restarted.
+3. Trust removed and the env unset immediately afterwards; verified by having Go
+   connect through the proxy and fail with `x509: certificate is not trusted`.
+
+Both clients honour the proxy: the Electron side and the Go language server.
+
+## Request line and headers — a generation call
+
+```
+POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1
+Host: daily-cloudcode-pa.googleapis.com
+User-Agent: antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)
+Content-Type: application/json
+Authorization: Bearer <281 chars>
+X-Aicode-Account-Track: consumer
+Accept-Encoding: gzip
+```
+
+Seven headers including `Host` and `Content-Length`. **There is no
+`Request_id` header** — that id lives in the body (below). `Connection` is
+hop-by-hop and stripped by the proxy view, so its presence cannot be judged here.
+
+Transport is HTTP/1.1 with `?alt=sse`, not HTTP/2.
+
+## Body shape — real values
+
+```json
+{
+  "model": "gemini-4-neon-medium",
+  "project": "aicode-consumers",
+  "requestId": "agent/<cascade_id>/<epoch_ms>/<trajectory_id>/<step>",
+  "requestType": "agent",
+  "userAgent": "antigravity",
+  "request": {
+    "contents": [...],
+    "systemInstruction": {...},
+    "tools": [{"functionDeclarations": [ ... 18 entries ... ]}],
+    "sessionId": "1726202844035012534",
+    "generationConfig": {
+      "maxOutputTokens": 262144,
+      "thinkingConfig": {"includeThoughts": true, "thinkingLevel": "MEDIUM"}
+    },
+    "labels": {
+      "cascade_id": "5b4d4285-b0fa-4992-a07b-816ad7b3bf8d",
+      "root_cascade_id": "5b4d4285-b0fa-4992-a07b-816ad7b3bf8d",
+      "trajectory_id": "c613578a-6cb4-48f4-8b5a-62bb32e79440",
+      "trajectory_source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+      "request_id": "c613578a-6cb4-48f4-8b5a-62bb32e79440-86",
+      "last_execution_id": "7356822d-08cb-42f6-94b7-e71d17ce0b5d",
+      "last_step_index": 198,
+      "model_enum": "MODEL_PLACEHOLDER_M533",
+      "inbound_edges": "<2.2 KB string>",
+      "used_claude": true,
+      "used_claude_conservative": true,
+      "used_non_gemini_model": true
+    }
+  }
+}
+```
+
+Concrete reading of the ids:
+
+- `requestId` = `agent/` + cascade id + `/` + epoch milliseconds + `/` +
+  trajectory id + `/` + step number (97 chars in the sample).
+- `labels.request_id` = trajectory id + `-` + a per-request counter (85, then 86
+  on the next request).
+- `sessionId` = **fnv1a64(cascade_id)** rendered as a signed decimal. Checked:
+  fnv1a64(`5b4d4285-…b3bf8d`) = `1726202844035012534`, exactly the captured value.
+  The bridge's rule is therefore correct, and the hash input is the cascade id.
+- `last_step_index` and the trailing `/199` of `requestId` differ by one because
+  they are sampled at different points of the same turn.
+
+## Deltas against the bridge
+
+| # | App | Bridge today | Action |
+|---|---|---|---|
+| 1 | no `Request_id` header | sends `Request_id` | remove the header |
+| 2 | `request.labels` with 12 keys | absent | add |
+| 3 | `generationConfig.maxOutputTokens = 262144` | unknown/absent | set |
+| 4 | `generationConfig.thinkingConfig = {includeThoughts: true, thinkingLevel: "MEDIUM"}` | absent | add |
+| 5 | `requestId` = `agent/<cascade>/<ms>/<trajectory>/<step>` | conv/uuid | rewrite |
+| 6 | `project` = `aicode-consumers` | same | keep |
+| 7 | HTTP/1.1 + `alt=sse` | `auto` prefers h2 | prefer 1.1 |
+
+Not captured, still open: values of `inbound_edges` (2.2 KB of graph state) and
+the 18 tool declarations, which are agent-session state rather than protocol.
