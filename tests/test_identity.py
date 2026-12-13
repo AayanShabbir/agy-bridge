@@ -233,3 +233,8 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(lab["last_step_index"], "7")
         self.assertEqual(lab["used_claude"], "false")
         self.assertEqual(lab["used_non_gemini_model"], "false")
+
+def test_user_agent_matches_the_wire_capture_exactly():
+    # Captured from the 2.40.0 client; the build token is a literal in its binary.
+    assert identity.user_agent({}) == (
+        "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)")

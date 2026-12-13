@@ -13,7 +13,9 @@ import time
 import uuid
 
 DEFAULT_APP_VERSION = "2.40.0"
-DEFAULT_BUILD = "5902526466359296"
+# The build token the 2.40.0 client actually sends (`cl=%d` in the binary, which
+# contains this literal 5x). The previous value appeared nowhere in the app.
+DEFAULT_BUILD = "1042482837"
 FALLBACK_UA = "antigravity/cli/1.4.0 (aidev_client; os_type=darwin; arch=arm64)"
 PROMPT_ID_PREFIX = "antigravity/baic/prompt_id/v1"
 LABEL_PRODUCT_ID = "48c6cd67-05ce-4112-a170-ad8e0c7c136c"
