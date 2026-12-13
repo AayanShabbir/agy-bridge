@@ -552,7 +552,13 @@ _POOL_IDLE_TTL = 55.0
 # "go" (Go sidecar; opt-in, falls back to auto when the binary is absent).
 _HTTP_MODE = (os.environ.get("AGY_BRIDGE_TRANSPORT") or os.environ.get("AGY_BRIDGE_HTTP") or "auto").strip().lower()
 # Emit Go's h2 pseudo-header order from httpcore (docs/re/h2-order.md).
-_H2_GO_ORDER = (os.environ.get("AGY_BRIDGE_H2_GO_ORDER") or "").strip().lower() in ("1", "true", "yes")
+# On by default; 0/false/no/off opts out.
+def _h2_go_order_from_env(env=None):
+    env = os.environ if env is None else env
+    return (env.get("AGY_BRIDGE_H2_GO_ORDER") or "").strip().lower() not in ("0", "false", "no", "off")
+
+
+_H2_GO_ORDER = _h2_go_order_from_env()
 _H2_ORDER_STATE = None
 _HTTP2_AVAILABLE = None
 
@@ -1012,10 +1018,15 @@ def _load_go_order_patch():
     return mod
 
 
+def _h2_go_order_effective():
+    """On only when enabled and the effective transport speaks h2 (go/1.1 emit their own or none)."""
+    return bool(_H2_GO_ORDER) and _effective_http_mode() in ("h2", "2")
+
+
 def _ensure_h2_go_order():
     """Install the Go header-order patch at most once; returns go-order/stock/rejected."""
     global _H2_ORDER_STATE
-    if not _H2_GO_ORDER:
+    if not _h2_go_order_effective():
         return "stock"
     if _H2_ORDER_STATE is None:
         try:
@@ -1545,7 +1556,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get("AGY_BRIDGE_PROJECT", "").strip():
                 project = os.environ["AGY_BRIDGE_PROJECT"].strip()
                 project_source = "env"
-            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "http_mode": _effective_http_mode(), "transport": _effective_http_mode(), "h2_go_order": _H2_GO_ORDER, "token_source": token_source(), "identity": {"ua": UA, "project": project, "project_source": project_source}})
+            self._json(200, {"status": "ok" if ok else "degraded", "lane": "agy-bridge", "requests": reqs, "last_ts": last_ts, "errors": errs, "models": models, "port": PORT, "http_mode": _effective_http_mode(), "transport": _effective_http_mode(), "h2_go_order": _h2_go_order_effective(), "token_source": token_source(), "identity": {"ua": UA, "project": project, "project_source": project_source}})
         elif self.path == "/v1/models":
             with _MODELS_LOCK:
                 models = list(MODELS)

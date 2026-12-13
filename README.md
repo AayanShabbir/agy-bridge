@@ -144,7 +144,7 @@ them there (inbound host metadata, response-only reads, or other request legs).
 | `AGY_BRIDGE_THOUGHTS` | `0` | `1` prepends upstream thinking as a `<thought>` block. |
 | `AGY_BRIDGE_TRANSPORT` | `auto` | Upstream transport: `auto` (h2 when `httpx[http2]` is installed, else 1.1), `h2`, `1.1`, or `go` (opt-in Go sidecar, falls back to `auto` with one warning when the binary is missing). `AGY_BRIDGE_HTTP` is still read as a fallback. `/health` reports the effective value as `transport` (and `http_mode`). See Transport. |
 | `AGY_BRIDGE_SIDECAR` | unset | Path to the `agy-sidecar` binary for `AGY_BRIDGE_TRANSPORT=go`. Falls back to `sidecar/agy-sidecar` next to the repo, then `agy-sidecar` on `PATH`. |
-| `AGY_BRIDGE_H2_GO_ORDER` | `0` | `1` applies the httpcore patch that makes httpx emit Go's h2 pseudo-header order (`:authority,:method,:path,:scheme`, `accept-encoding` last). Guarded against httpcore drift; a rejected guard logs one warning and keeps stock order. |
+| `AGY_BRIDGE_H2_GO_ORDER` | `1` | On by default: applies the httpcore patch that makes httpx emit Go's h2 pseudo-header order (`:authority,:method,:path,:scheme`, `accept-encoding` last). `0`/`false`/`no`/`off` disables it. Guarded against httpcore drift: the patch binds to private httpcore internals and is only installed when the effective transport is h2; a rejected guard logs one warning and keeps stock order. |
 | `AGY_BRIDGE_QUOTA_HEADER` | on | `0` (also `false`/`no`/`off`) suppresses `X-Goog-User-Project` for an owned project. On by default because the app sends that header whenever a project resolves; known risk: it can 403 with `SERVICE_DISABLED` when the project is not enabled for the API, so the env var is the escape hatch. |
 | `AGY_BRIDGE_REQUEST_REASON` | unset | Sent verbatim as `X-Goog-Request-Reason`. Off by default because the app's value rule for it is still unresolved. |
 | `AGY_BRIDGE_UA` | app-shaped `antigravity/hub/...` | Override the upstream `User-Agent`. |
@@ -202,18 +202,24 @@ captured, so parity with the app is unproven; the app family is built with Go
 1.28, and a 1.27.1 build differs measurably from 1.28 (`docs/re/sidecar.md`).
 That is why `go` is not the default.
 
-### Go header order (`AGY_BRIDGE_H2_GO_ORDER=1`)
+### Go header order (`AGY_BRIDGE_H2_GO_ORDER`)
 
-The flag applies `docs/re/transport-probes/go_order_http2.py` before the first
-httpx request, so the h2 client sends `:authority,:method,:path,:scheme` with
-`accept-encoding` last, like Go. The patch is guarded: if httpcore's private
-`_send_request_headers` no longer looks as expected, it logs one warning and
-leaves stock order in place. Only the sync client is patched (the bridge is
-sync). Go randomizes regular-header order per request (4 rotations in 20 runs),
-so pseudo-header order is the only stable signal.
+The patch is on by default. It applies `docs/re/transport-probes/go_order_http2.py`
+before the first httpx request, so the h2 client sends
+`:authority,:method,:path,:scheme` with `accept-encoding` last, like Go. It binds
+to httpcore's private `_send_request_headers` with a version guard: if that
+function no longer looks as expected, the guard logs one warning and leaves stock
+order in place, and the request is never failed. When the effective transport is
+`go` or `1.1` the patch is not installed (there is no httpx h2 request to shape).
+Only the sync client is patched (the bridge is sync). Go randomizes
+regular-header order per request (4 rotations in 20 runs), so pseudo-header order
+is the only stable signal.
 
-`/health` reports the effective path as `transport` (`go`/`h2`/`1.1`) and the
-flag as `h2_go_order`.
+Opt out with `AGY_BRIDGE_H2_GO_ORDER=0` (also `false`, `no`, `off`).
+
+`/health` reports the effective path as `transport` (`go`/`h2`/`1.1`) and
+`h2_go_order` as the effective value: `true` only when enabled and the transport
+is h2.
 
 The HTTP/1.1 path adds `Connection: keep-alive` (Python's `http.client` does),
 which Go's client does not send on h2. It is a known delta and is not stripped.

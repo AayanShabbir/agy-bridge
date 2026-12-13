@@ -155,28 +155,59 @@ class TestH2GoOrder(unittest.TestCase):
     def _fake_patch(self, install):
         return types.SimpleNamespace(install=install)
 
-    def test_install_runs_once_under_flag(self):
+    def test_enabled_by_default_and_explicit_opt_out(self):
+        self.assertTrue(bridge._h2_go_order_from_env({}))
+        for value in ("1", "true", "yes", "on", "anything"):
+            self.assertTrue(bridge._h2_go_order_from_env({"AGY_BRIDGE_H2_GO_ORDER": value}))
+        for value in ("0", "false", "no", "off", " OFF "):
+            self.assertFalse(bridge._h2_go_order_from_env({"AGY_BRIDGE_H2_GO_ORDER": value}))
+
+    def test_effective_only_on_h2(self):
+        with mock.patch.object(bridge, "_H2_GO_ORDER", True):
+            for mode, expected in (("h2", True), ("auto", True), ("go", False), ("1.1", False)):
+                with mock.patch.object(bridge, "_HTTP_MODE", mode), \
+                     mock.patch.object(bridge, "_http2_available", return_value=True), \
+                     mock.patch.object(bridge, "_sidecar_path", return_value="/bin/true"):
+                    self.assertIs(bridge._h2_go_order_effective(), expected, mode)
+
+    def test_install_runs_once_on_h2(self):
         install = mock.Mock()
         fake_httpcore = types.SimpleNamespace(__version__="1.0.9")
         with mock.patch.object(bridge, "_H2_GO_ORDER", True), \
+             mock.patch.object(bridge, "_HTTP_MODE", "h2"), \
              mock.patch.object(bridge, "_H2_ORDER_STATE", None), \
              mock.patch.object(bridge, "_load_go_order_patch", return_value=self._fake_patch(install)), \
-             mock.patch.dict(sys.modules, {"httpcore": fake_httpcore}):
+             mock.patch.dict(sys.modules, {"httpcore": fake_httpcore}), \
+             mock.patch.object(bridge, "logerr") as logerr:
             self.assertEqual(bridge._ensure_h2_go_order(), "go-order")
             self.assertEqual(bridge._ensure_h2_go_order(), "go-order")
         self.assertEqual(install.call_count, 1)
+        self.assertIn("httpcore 1.0.9", logerr.call_args[0][0])
 
-    def test_no_patch_without_flag(self):
+    def test_no_patch_when_disabled(self):
         install = mock.Mock()
         with mock.patch.object(bridge, "_H2_GO_ORDER", False), \
+             mock.patch.object(bridge, "_HTTP_MODE", "h2"), \
              mock.patch.object(bridge, "_H2_ORDER_STATE", None), \
              mock.patch.object(bridge, "_load_go_order_patch", return_value=self._fake_patch(install)):
             self.assertEqual(bridge._ensure_h2_go_order(), "stock")
         install.assert_not_called()
 
+    def test_no_patch_when_transport_cannot_use_it(self):
+        for mode in ("go", "1.1"):
+            install = mock.Mock()
+            with mock.patch.object(bridge, "_H2_GO_ORDER", True), \
+                 mock.patch.object(bridge, "_HTTP_MODE", mode), \
+                 mock.patch.object(bridge, "_H2_ORDER_STATE", None), \
+                 mock.patch.object(bridge, "_sidecar_path", return_value="/bin/true"), \
+                 mock.patch.object(bridge, "_load_go_order_patch", return_value=self._fake_patch(install)):
+                self.assertEqual(bridge._ensure_h2_go_order(), "stock", mode)
+            install.assert_not_called()
+
     def test_guard_rejection_does_not_raise(self):
         install = mock.Mock(side_effect=RuntimeError("httpcore 9.9 changed"))
         with mock.patch.object(bridge, "_H2_GO_ORDER", True), \
+             mock.patch.object(bridge, "_HTTP_MODE", "h2"), \
              mock.patch.object(bridge, "_H2_ORDER_STATE", None), \
              mock.patch.object(bridge, "_load_go_order_patch", return_value=self._fake_patch(install)), \
              mock.patch.object(bridge, "logerr") as logerr:
