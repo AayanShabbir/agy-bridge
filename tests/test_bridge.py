@@ -452,17 +452,18 @@ class Phase1AndRound2Tests(unittest.TestCase):
             big = {"blob": "a" * 2048}
             bridge._cloud_post("/big", big)
             _, big_body, big_hdrs = captured[-1]
-            self.assertEqual(big_hdrs.get("Content-Encoding"), "gzip")
+            # The app never compresses its request bodies, so neither do we.
+            self.assertNotIn("Content-Encoding", big_hdrs)
             self.assertNotIn("Accept-Encoding", big_hdrs)
-            self.assertEqual(json.loads(gzip.decompress(big_body)), big)
+            self.assertEqual(json.loads(big_body), big)
 
             raw = b"y" * 1500
             r = bridge._cloud_stream("/v1internal:streamGenerateContent?alt=sse", raw, headers={"Authorization": "Bearer t"})
             r.close()
             _, s_body, s_hdrs = captured[-1]
-            self.assertEqual(s_hdrs.get("Content-Encoding"), "gzip")
+            self.assertNotIn("Content-Encoding", s_hdrs)
             self.assertNotIn("Accept-Encoding", s_hdrs)
-            self.assertEqual(gzip.decompress(s_body), raw)
+            self.assertEqual(s_body, raw)
 
 
     def test_gzipped_upstream_json_is_unwrapped(self):

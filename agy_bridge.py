@@ -696,11 +696,10 @@ class _PooledResponse:
         self.close()
 
 def _maybe_gzip(body_bytes, headers):
-    hdrs = dict(headers or {})
-    if body_bytes and len(body_bytes) >= 1024 and not any(k.lower() == "content-encoding" for k in hdrs):
-        body_bytes = gzip.compress(body_bytes, compresslevel=1)
-        hdrs["Content-Encoding"] = "gzip"
-    return body_bytes, hdrs
+    """The app sends request bodies uncompressed (live capture: 142 KB with no
+    Content-Encoding), so we do too — a header the client never sends is a
+    positive forgery signal. Kept as a hook so call sites stay unchanged."""
+    return body_bytes, dict(headers or {})
 
 def _with_gzip_accept(hdrs):
     """Go's net/http sends exactly `gzip`; httpx would add deflate/br/zstd."""

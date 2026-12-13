@@ -52,7 +52,7 @@ headers (6):
   Content-Type: application/json
   User-Agent: antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=5902526466359296)
   X-Aicode-Account-Track: consumer
-  X-Aicode-Prompt-Id: 1d9247bb10b84436b2790a47a836f668
+  X-Aicode-Prompt-Id: 89cffff680ad9d7c3594cd8ff809c288
 body keys (7): model, project, request, requestId, requestType, userAgent, userPromptId
 request keys (6): contents, generationConfig, labels, sessionId, systemInstruction, tools
 generationConfig keys (2): maxOutputTokens, thinkingConfig
@@ -120,13 +120,13 @@ thinkingConfig keys (2): includeThoughts, thinkingLevel
 | item | app rule + evidence | bridge value | verdict | note |
 |---|---|---|---|---|
 | `project` | the resolved GCP project id — *docs/re/ids-and-body-2.md §4 (wrapper field list: project, user_agent, model, request_i...* | aicode-consumers | VALUE_ONLY | bridge sends aicode-consumers unless AGY_BRIDGE_PROJECT resolves a project |
-| `requestId` | format <convID>/<uuid-v4> (or the continuation form) — *docs/re/ids-and-body.md §3 (ccpa.ComputeRequestID 0x101655d10, call 0x101d32d9c)* | agent/89ec3c38-9288-4859-8d2a-1ed7595155aa/1797123328848/18338c36-a864-4ad3-83dd-998c49... | EXACT |  |
-| `request` | the inner GenerateContentRequest object — *docs/re/ccpa-header-map.md §3c (MarshalRequest marshals v1internal.GenerateContentReque...* | {'contents': [{'role': 'user', 'parts': [{'text': 'hello'}]}], 'systemInstruction': {'role': 'user', 'parts': [{'text': 'be terse'}]}, 'tools': [{'functionDeclarations': [{'name': 'ping', 'description': 'p', 'parameters': {'type': 'object', 'properties': {}}}]}], 'generationConfig': {'thinkingConfig': {'includeThoughts': True, 'thinkingLevel': 'HIGH'}, 'maxOutputTokens': 262144}, 'sessionId': '-5424242154324822276', 'labels': {'cascade_id': '89ec3c38-9288-4859-8d2a-1ed7595155aa', 'root_cascade_id': '89ec3c38-9288-4859-8d2a-1ed7595155aa', 'trajectory_id': '18338c36-a864-4ad3-83dd-998c493e371b', 'trajectory_source': 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT', 'request_id': '18338c36-a864-4ad3-83dd-998c493e371b-6', 'last_execution_id': 'be23387a-7b67-430f-8982-78624ad04afe', 'last_step_index': 6, 'inbound_edges': '[]', 'used_claude': False, 'used_claude_conservative': False, 'used_non_gemini_model': False}} | EXACT |  |
+| `requestId` | format <convID>/<uuid-v4> (or the continuation form) — *docs/re/ids-and-body.md §3 (ccpa.ComputeRequestID 0x101655d10, call 0x101d32d9c)* | agent/ef1215ba-2575-463c-ba13-da861578ac50/1797126920306/9ca37d45-490c-4e80-9311-ba0216... | EXACT |  |
+| `request` | the inner GenerateContentRequest object — *docs/re/ccpa-header-map.md §3c (MarshalRequest marshals v1internal.GenerateContentReque...* | {'contents': [{'role': 'user', 'parts': [{'text': 'hello'}]}], 'systemInstruction': {'role': 'user', 'parts': [{'text': 'be terse'}]}, 'tools': [{'functionDeclarations': [{'name': 'ping', 'description': 'p', 'parameters': {'type': 'object', 'properties': {}}}]}], 'generationConfig': {'thinkingConfig': {'includeThoughts': True, 'thinkingLevel': 'HIGH'}, 'maxOutputTokens': 262144}, 'sessionId': '8638815120390418087', 'labels': {'cascade_id': 'ef1215ba-2575-463c-ba13-da861578ac50', 'root_cascade_id': 'ef1215ba-2575-463c-ba13-da861578ac50', 'trajectory_id': '9ca37d45-490c-4e80-9311-ba02165de78a', 'trajectory_source': 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT', 'request_id': '9ca37d45-490c-4e80-9311-ba02165de78a-6', 'last_execution_id': '66888cf7-f0be-4b64-a2f2-2b7bd641ef90', 'last_step_index': '6', 'inbound_edges': '[]', 'used_claude': 'false', 'used_claude_conservative': 'false', 'used_non_gemini_model': 'false'}} | EXACT |  |
 | `model` | the upstream model identifier string — *docs/re/ids-and-body-2.md §4 (user_agent/model in the wrapper field list); §3 routing* | gemini-4-hydrogen-high | VALUE_ONLY | bridge maps client aliases to upstream ids (MODEL_ALIASES) |
 | `userAgent` | literal antigravity — *docs/re/ids-and-body.md §4 (GetUserAgentName 0x101d11bd0; literal @0x103a37a25)* | antigravity | EXACT |  |
 | `requestType` | one of 13 literals; agent by default, rewritten to custom_agent when root_cascade_id !=... — *docs/re/ids-and-body.md §4 (switch 0x102ed683c; override 0x102ed6b5c)* | agent | VALUE_ONLY | bridge is always agent; a child-cascade turn would be custom_agent |
 | `userPromptId` | proto field user_prompt_id at wrapper +0x40 — *docs/re/ids-and-body-2.md §4 (getter 0x100acbf40, zero callers; producer unresolved)* | (absent) | UNVERIFIED | bridge sets it only on AGY_BRIDGE_BAIC |
-| `labels` | request.labels carries twelve analytics keys on every generation turn — *docs/re/live-capture.md; supersedes the static reading in docs/re/ids-and-body.md §5* | {'cascade_id': '89ec3c38-9288-4859-8d2a-1ed7595155aa', 'root_cascade_id': '89ec3c38-9288-4859-8d2a-1ed7595155aa', 'trajectory_id': '18338c36-a864-4ad3-83dd-998c493e371b', 'trajectory_source': 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT', 'request_id': '18338c36-a864-4ad3-83dd-998c493e371b-6', 'last_execution_id': 'be23387a-7b67-430f-8982-78624ad04afe', 'last_step_index': 6, 'inbound_edges': '[]', 'used_claude': False, 'used_claude_conservative': False, 'used_non_gemini_model': False} | SHAPE_ONLY | values derived; the key set matches the capture exactly |
+| `labels` | request.labels carries twelve analytics keys on every generation turn — *docs/re/live-capture.md; supersedes the static reading in docs/re/ids-and-body.md §5* | {'cascade_id': 'ef1215ba-2575-463c-ba13-da861578ac50', 'root_cascade_id': 'ef1215ba-2575-463c-ba13-da861578ac50', 'trajectory_id': '9ca37d45-490c-4e80-9311-ba02165de78a', 'trajectory_source': 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT', 'request_id': '9ca37d45-490c-4e80-9311-ba02165de78a-6', 'last_execution_id': '66888cf7-f0be-4b64-a2f2-2b7bd641ef90', 'last_step_index': '6', 'inbound_edges': '[]', 'used_claude': 'false', 'used_claude_conservative': 'false', 'used_non_gemini_model': 'false'} | SHAPE_ONLY | values derived; the key set matches the capture exactly |
 | `enabledCreditTypes` | absent (no app write site located) — *docs/re/ids-and-body.md §5 (wrapper field survey; no credit-types producer)* | (absent) | EXACT | bridge adds it only when AGY_BRIDGE_CREDIT_TYPES is set |
 | `generationConfig` | maxOutputTokens 262144 with thinkingConfig {includeThoughts, thinkingLevel} — *docs/re/live-capture.md* | {'thinkingConfig': {'includeThoughts': True, 'thinkingLevel': 'HIGH'}, 'maxOutputTokens': 262144} | VALUE_ONLY |  |
 
@@ -139,7 +139,7 @@ thinkingConfig keys (2): includeThoughts, thinkingLevel
 | `tools` | present when the turn declares tools — *docs/re/ids-and-body.md §5* | [{'functionDeclarations': [{'name': 'ping', 'description': 'p', 'parameters': {'type': 'object', 'properties': {}}}]}] | EXACT |  |
 | `toolConfig` | not established by the evidence docs — *docs/re/ids-and-body.md §5 (no setter located for the optional inner fields)* | (absent) | UNVERIFIED |  |
 | `generationConfig` | the generation config object; its contents are unproven — *docs/re/ids-and-body.md §5 (container field list only; no child setter located)* | {'thinkingConfig': {'includeThoughts': True, 'thinkingLevel': 'HIGH'}, 'maxOutputTokens': 262144} | UNVERIFIED | container only: every child (thinkingConfig and its children, temperature, topP, stopSe... |
-| `sessionId` | format strconv.FormatInt(fnv1a64(S),10); S is the conversation/cascade id at request +0x60 — *docs/re/ids-and-body-2.md §2 (hash 0x101657484, store 0x1016575a0)* | -5424242154324822276 | UNVERIFIED | the identity of S is unresolved, so a hash match cannot be claimed |
+| `sessionId` | format strconv.FormatInt(fnv1a64(S),10); S is the conversation/cascade id at request +0x60 — *docs/re/ids-and-body-2.md §2 (hash 0x101657484, store 0x1016575a0)* | 8638815120390418087 | UNVERIFIED | the identity of S is unresolved, so a hash match cannot be claimed |
 | `continuationToken` | present on continuation legs — *docs/re/ids-and-body.md §3 (continuation branch of ComputeRequestID)* | (absent) | UNVERIFIED |  |
 
 ## generationConfig / thinking
@@ -158,8 +158,8 @@ thinkingConfig keys (2): includeThoughts, thinkingLevel
 
 | item | app rule + evidence | bridge value | verdict | note |
 |---|---|---|---|---|
-| `request_id` | agent/<cascade_id>/<unix_ms>/<trajectory_id>/<step> — *docs/re/live-capture.md (captured requestId) ; static branch reading in docs/re/ids-and...* | agent/89ec3c38-9288-4859-8d2a-1ed7595155aa/1797123328848/18338c36-a864-4ad3-83dd-998c49... | EXACT |  |
-| `session_id_value` | signed decimal FNV-1a-64 of the conversation/cascade id — *docs/re/ids-and-body-2.md §2 (HashSessionID 0x101655c60)* | -5424242154324822276 | UNVERIFIED |  |
+| `request_id` | agent/<cascade_id>/<unix_ms>/<trajectory_id>/<step> — *docs/re/live-capture.md (captured requestId) ; static branch reading in docs/re/ids-and...* | agent/ef1215ba-2575-463c-ba13-da861578ac50/1797126920306/9ca37d45-490c-4e80-9311-ba0216... | EXACT |  |
+| `session_id_value` | signed decimal FNV-1a-64 of the conversation/cascade id — *docs/re/ids-and-body-2.md §2 (HashSessionID 0x101655c60)* | 8638815120390418087 | UNVERIFIED |  |
 | `prompt_id` | hex(sha256('antigravity/baic/prompt_id/v1' + trajectory + '/' + execution)[0:16]) — *docs/re/ids-and-body.md §1 (deriveBAICPromptID 0x101d13740, sha256 0x101d13794)* | (absent) | EXACT | AGY_BRIDGE_BAIC=1 emits it; the execution-id input is unverified |
 | `metadata_passthrough` | the request metadata map is copied verbatim to headers; the app contributes only reques... — *docs/re/ccpa-header-map.md §2 (copy 0x102ed6dc0; colon check 0x102ed6ac)* | (absent) | EXACT | bridge originates no passthrough metadata keys |
 
@@ -171,7 +171,7 @@ thinkingConfig keys (2): includeThoughts, thinkingLevel
 | `h2_pseudo_header_order` | :authority, :method, :path, :scheme — *docs/re/h2-order.md §3 (measured, stable 5/5 runs)* | [':method', ':authority', ':scheme', ':path'] | SHAPE_ONLY | AGY_BRIDGE_H2_GO_ORDER=1 patches httpcore to this order; default is stock |
 | `h2_regular_header_order` | a random rotation of the caller's headers with content-length then accept-encoding last — *docs/re/sidecar.md §1 (20 runs, 4 rotations)* | dict insertion order, accept-encoding last | VALUE_ONLY | no stable target exists; only 'accept-encoding last' is stable |
 | `alpn` | h2, http/1.1 — *docs/re/transport.md §3 (ALPN row)* | http/1.1 only, no ALPN offer (stdlib) | SHAPE_ONLY | stdlib 1.1 offers no ALPN; httpx offers h2, http/1.1 as the app does |
-| `content_length` | present on every POST — *docs/re/h2-order.md §3 (decoded HEADERS list includes content-length)* | 1093 | EXACT |  |
+| `content_length` | present on every POST — *docs/re/h2-order.md §3 (decoded HEADERS list includes content-length)* | 1100 | EXACT |  |
 | `connection_header` | absent — *docs/re/live-capture.md (mitmproxy is an HTTP proxy and strips hop-by-hop headers, so a...* | (absent) | UNVERIFIED | the 1.1 funnel adds Connection: keep-alive; the h2 funnel pops it |
 | `header_casing` | canonical MIME casing via net/textproto.CanonicalMIMEHeaderKey — *docs/re/header-values-2.md §1 (canonicalise 0x101d12638, 0x101d126f8)* | canonical Title-Case in the dict; h2 lowercases | EXACT |  |
 
@@ -179,7 +179,7 @@ thinkingConfig keys (2): includeThoughts, thinkingLevel
 
 | item | app rule + evidence | bridge value | verdict | note |
 |---|---|---|---|---|
-| `compression_request_body` | absent: no Content-Encoding writer anywhere on the CCPA path — *docs/re/ccpa-headers.md §1/§3 (no Accept-Encoding or Content-Encoding write in the app)* | (absent) | EXACT | bridge gzips request bodies >=1024 bytes and sets Content-Encoding |
+| `compression_request_body` | absent: no Content-Encoding writer anywhere on the CCPA path — *docs/re/ccpa-headers.md §1/§3 (no Accept-Encoding or Content-Encoding write in the app)* | (absent) | EXACT | bridge sends uncompressed bodies too: a Content-Encoding header the app never writes is... |
 | `transport_retry` | no app-side retry evidence in the nine docs — *docs/re/sidecar.md §3 (retry lives in agy_bridge.py; no app retry claim)* | 2 attempts; 401 token refresh; 429 backoff | UNVERIFIED | bridge: 2 attempts, 401 refresh, 429 backoff |
 | `token_refresh_margin` | oauth2 token source refresh margin not traced — *docs/re/ccpa-headers.md §0 (oauth2.Token.SetAuthHeader 0x101d06c24; source not traced)* | refreshes at expiry; margin not modelled | UNVERIFIED |  |
 | `streaming_cadence` | SSE read cadence not measured — *docs/re/transport.md 'Not measured / limits' (only header order captured)* | SSE as read; keep-alive every 10s | UNVERIFIED | bridge parses SSE as read and emits a keep-alive on an interval |
