@@ -24,7 +24,7 @@ OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thoug
 prefix only when asked (AGY_BRIDGE_THOUGHTS=1), otherwise skipped.
 """
 from collections import OrderedDict
-import atexit, base64, gzip, hashlib, hmac, http.client, importlib.util, io, ipaddress, json, os, re, shutil, socket, sqlite3, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import atexit, base64, gzip, hashlib, hmac, http.client, importlib.util, io, ipaddress, json, os, re, shutil, socket, sqlite3, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import identity
@@ -842,8 +842,12 @@ def _h2_stream(path, body_bytes, headers, timeout):
 
 
 _SIDECAR_NAME = "agy-sidecar"
-_SIDECAR_LOCK = threading.Lock()
-_SIDECAR_PROC = None
+# Pool of sidecar processes: one request per process at a time, but parallel
+# requests no longer queue behind a single global lock.
+_SIDECAR_POOL_MAX = max(1, int(os.environ.get("AGY_BRIDGE_SIDECAR_POOL", "4") or 4))
+_SIDECAR_IDLE = []
+_SIDECAR_LIVE = 0
+_SIDECAR_COND = threading.Condition()
 _SIDECAR_WARNED = False
 
 
@@ -884,26 +888,59 @@ def _frame_read(f):
     return _read_exact(f, n) if n else b""
 
 
-def _sidecar_spawn():
-    global _SIDECAR_PROC
-    proc = _SIDECAR_PROC
-    if proc is None or proc.poll() is not None:
-        proc = _SIDECAR_PROC = subprocess.Popen(
-            [_sidecar_path()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
-    return proc
+def _sidecar_acquire():
+    """Take an idle sidecar process, or start one if the pool has room."""
+    global _SIDECAR_LIVE
+    with _SIDECAR_COND:
+        while True:
+            while _SIDECAR_IDLE:
+                proc = _SIDECAR_IDLE.pop()
+                if proc.poll() is None:
+                    return proc
+                _SIDECAR_LIVE -= 1
+            if _SIDECAR_LIVE < _SIDECAR_POOL_MAX:
+                _SIDECAR_LIVE += 1
+                try:
+                    return subprocess.Popen(
+                        [_sidecar_path()], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL)
+                except Exception:
+                    _SIDECAR_LIVE -= 1
+                    raise
+            _SIDECAR_COND.wait(30)
 
 
-def _sidecar_abort():
-    """Kill the shared process and drop the lock. Caller holds the lock."""
-    global _SIDECAR_PROC
-    proc, _SIDECAR_PROC = _SIDECAR_PROC, None
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    _SIDECAR_LOCK.release()
+def _sidecar_release(proc, kill=False):
+    """Return a process to the pool, or kill it when the stream broke."""
+    global _SIDECAR_LIVE
+    with _SIDECAR_COND:
+        if kill or proc is None or proc.poll() is not None:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            if proc is not None:
+                _SIDECAR_LIVE -= 1
+        else:
+            _SIDECAR_IDLE.append(proc)
+        _SIDECAR_COND.notify()
+
+
+def _sidecar_abort_all():
+    global _SIDECAR_LIVE
+    with _SIDECAR_COND:
+        while _SIDECAR_IDLE:
+            proc = _SIDECAR_IDLE.pop()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            _SIDECAR_LIVE -= 1
+        _SIDECAR_COND.notify_all()
+
+
+atexit.register(_sidecar_abort_all)
 
 
 def _sidecar_warn(msg):
@@ -929,10 +966,7 @@ class _SidecarResponse:
         if self._released:
             return
         self._released = True
-        if kill:
-            _sidecar_abort()
-        else:
-            _SIDECAR_LOCK.release()
+        _sidecar_release(self._proc, kill=kill)
 
     def _fill(self):
         try:
@@ -976,11 +1010,9 @@ class _SidecarResponse:
 
 def _go_stream(path, body_bytes, headers, timeout):
     """One streaming POST through the Go sidecar (protocol: sidecar/README.md)."""
-    _SIDECAR_LOCK.acquire()
     try:
-        proc = _sidecar_spawn()
+        proc = _sidecar_acquire()
     except OSError as e:
-        _sidecar_abort()
         raise _SidecarUnavailable(f"sidecar failed to start: {e}") from e
     try:
         _frame_write(proc.stdin, {
@@ -993,11 +1025,11 @@ def _go_stream(path, body_bytes, headers, timeout):
         })
         meta = json.loads(_frame_read(proc.stdout) or b"{}")
     except Exception as e:
-        _sidecar_abort()
+        _sidecar_release(proc, kill=True)
         raise RuntimeError(f"sidecar protocol failure: {e}") from e
     if meta.get("type") != "head":
         # Error frame before headers; the process itself is still healthy.
-        _SIDECAR_LOCK.release()
+        _sidecar_release(proc)
         raise RuntimeError("sidecar: " + str(meta.get("message") or "no head frame"))
     status = int(meta.get("status") or 0)
     msg = http.client.HTTPMessage()
@@ -1014,7 +1046,7 @@ def _go_stream(path, body_bytes, headers, timeout):
         except _SidecarUnavailable:
             pass
         finally:
-            _SIDECAR_LOCK.release()
+            _sidecar_release(proc)
         raise urllib.error.HTTPError(f"https://{HOST}{path}", status, "", msg,
                                      io.BytesIO(_maybe_gunzip(bytes(raw))))
     return _SidecarResponse(proc, status, msg)
@@ -1426,8 +1458,63 @@ def _conversation_id(params, messages):
     return f"sess-{h.hexdigest()[:20]}"
 
 
+_CONV_DB = os.path.join(CONFIG_DIR, "conversations.db")
+_CONV_LOCK = threading.Lock()
+_CONV_MAX = 1000
+
+
+def _is_claude(model):
+    return "claude" in (model or "").lower()
+
+
+def conv_turn(key, model):
+    """Advance one conversation and return its ids.
+
+    The app keeps one cascade per conversation and its step index climbs every
+    turn (241, 198 in the capture), so both have to survive between requests.
+    Falls back to the in-memory ids if the state dir is not writable.
+    """
+    now = time.time()
+    try:
+        with _CONV_LOCK:
+            conn = sqlite3.connect(_CONV_DB, timeout=5)
+            try:
+                conn.execute("""CREATE TABLE IF NOT EXISTS conv(
+                    key TEXT PRIMARY KEY, cascade TEXT, trajectory TEXT, step INTEGER,
+                    last_execution_id TEXT, used_claude INTEGER, updated REAL)""")
+                row = conn.execute(
+                    "SELECT cascade, trajectory, step, last_execution_id, used_claude "
+                    "FROM conv WHERE key=?", (key,)).fetchone()
+                if row:
+                    cascade, trajectory, step, prev_exec, seen = row
+                else:
+                    cascade, trajectory, step, prev_exec, seen = (
+                        str(uuid.uuid4()), str(uuid.uuid4()), 0, None, 0)
+                step += 1
+                this_exec = str(uuid.uuid4())
+                seen = 1 if (seen or _is_claude(model)) else 0
+                conn.execute(
+                    "INSERT OR REPLACE INTO conv(key,cascade,trajectory,step,"
+                    "last_execution_id,used_claude,updated) VALUES(?,?,?,?,?,?,?)",
+                    (key, cascade, trajectory, step, this_exec, seen, now))
+                conn.execute("DELETE FROM conv WHERE updated < ?", (now - 30 * 86400,))
+                conn.execute("DELETE FROM conv WHERE key NOT IN "
+                             "(SELECT key FROM conv ORDER BY updated DESC LIMIT ?)", (_CONV_MAX,))
+                conn.commit()
+            finally:
+                conn.close()
+        return {"cascade": cascade, "trajectory": trajectory, "step": step,
+                "last_execution_id": prev_exec or this_exec, "used_claude": bool(seen)}
+    except Exception as e:
+        logerr(f"conv state unavailable, using in-memory ids: {e}")
+        c, t, st = identity.conversation_ids(key)
+        return {"cascade": c, "trajectory": t, "step": st,
+                "last_execution_id": str(uuid.uuid4()), "used_claude": _is_claude(model)}
+
+
 def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None,
-                  continuation_token=None, user_prompt_id=None, credit_types=None, conversation_id=None):
+                  continuation_token=None, user_prompt_id=None, credit_types=None, conversation_id=None,
+                  turn=None):
     contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
     request = {"contents": contents}
     if system_parts:
@@ -1469,10 +1556,16 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
         gc["maxOutputTokens"] = 262144
     request["generationConfig"] = gc
     conv = conversation_id or _conversation_id(params, messages)
-    cascade, trajectory, step = identity.conversation_ids(conv)
+    if turn is None:
+        turn = conv_turn(conv, upstream_model)
+    cascade, trajectory, step = turn["cascade"], turn["trajectory"], turn["step"]
     # sessionId is fnv1a64 of the cascade id, confirmed by computing the captured value.
     request["sessionId"] = identity.session_id(cascade)
-    request["labels"] = identity.labels(cascade, trajectory, step, model=upstream_model)
+    request["labels"] = identity.labels(
+        cascade, trajectory, step, model=upstream_model,
+        last_execution_id=turn["last_execution_id"],
+        inbound_edges=identity.inbound_edges(cascade, step),
+        used_claude=turn["used_claude"])
     if continuation_token:
         request["continuationToken"] = str(continuation_token)
     body = {"project": project or PROJECT,
@@ -1624,6 +1717,7 @@ class Handler(BaseHTTPRequestHandler):
         print(f"REQ {req_num} model={model} stream={stream}", flush=True)
         msgs = body.get("messages") or []
         conv = _conversation_id(body, msgs)
+        turn = conv_turn(conv, MODEL_ALIASES.get(model, model))
         # The app sets X-Aicode-Prompt-Id and derives prompt_id only on the BAIC leg
         # (model id business_licensed_enterprise); a consumer Gemini turn takes the
         # default CCPA branch and sends neither the header nor userPromptId.
@@ -1632,7 +1726,7 @@ class Handler(BaseHTTPRequestHandler):
             project = get_project()
             req = build_request(model, msgs, body.get("tools"),
                                 body.get("tool_choice"), stream, None, params=body, project=project,
-                                conversation_id=conv)
+                                conversation_id=conv, turn=turn)
             prompt_id = None
             if _baic:
                 # The app hashes the trajectory id with this turn's execution id.
@@ -1679,7 +1773,7 @@ class Handler(BaseHTTPRequestHandler):
                     req2 = build_request(model, body.get("messages") or [], body.get("tools"),
                                          body.get("tool_choice"), stream, None, params=body,
                                          project=project, user_prompt_id=prompt_id,
-                                         conversation_id=conv)
+                                         conversation_id=conv, turn=turn)
                     _degrade_tool_parts(req2)
                     logerr("retrying with degraded tool parts (unsigned history)")
                     payload = json.dumps(req2, separators=(",", ":")).encode()

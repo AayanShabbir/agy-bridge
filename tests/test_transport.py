@@ -56,14 +56,10 @@ class SidecarCase(unittest.TestCase):
             f.write(STUB)
         os.chmod(self.stub, 0o755)
         bridge._SIDECAR_WARNED = False
-        bridge._SIDECAR_PROC = None
+        bridge._sidecar_abort_all()
 
     def tearDown(self):
-        proc, bridge._SIDECAR_PROC = bridge._SIDECAR_PROC, None
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-        if bridge._SIDECAR_LOCK.locked():
-            bridge._SIDECAR_LOCK.release()
+        bridge._sidecar_abort_all()
         bridge._SIDECAR_WARNED = False
         shutil.rmtree(self.tmp, ignore_errors=True)
 

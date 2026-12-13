@@ -59,3 +59,28 @@ everything above, plus 4 extra ciphers, an ffdhe group pair, and no ALPN.
 
 Nothing here is load-bearing for the server's view of the *request*; it is
 load-bearing for anyone fingerprinting the connection itself.
+
+## BoringSSL behind Go was not enough either (2026-12-12)
+
+Built public BoringSSL (HEAD) and pointed it at the same endpoint with the app's
+knobs — strict cipher list, `SSL_CTX_set1_group_ids` with the captured ids,
+ALPN `http/1.1`, TLS 1.2–1.3. Measured with the same probe:
+
+| | App | Go sidecar | BoringSSL (public HEAD) |
+|---|---|---|---|
+| Bytes | 1899 | 1587 | 1503 |
+| Ciphers | 13 | 13, same order | 13, **TLS 1.3 suites first** |
+| Groups | 11ec 11eb 11ed 18 19 1d 17 | identical | **11ec 1d 17 18** (ML-KEM768/1024 dropped) |
+| Extensions | 12 | 12 | **11** |
+
+Public BoringSSL does not advertise standalone ML-KEM768/1024, reorders the
+cipher list (1.3 suites first, where the app sends them last), and adds
+`session_ticket`/`psk_modes` while omitting `sct`, `status_request` and ECH.
+
+So the app's hello is not the default output of any public stack: it comes from
+Google's internal BoringSSL build with that curve set and that cipher order.
+Reproducing it byte-for-byte would mean shipping that build, not a public one.
+
+**Decision:** keep the Go sidecar. It matches ciphers, cipher order, groups,
+group order and ALPN exactly, and differs by two extensions (no ECH, extra
+`0x32`). Public BoringSSL is strictly further away on four axes.
