@@ -1889,5 +1889,140 @@ def _wait_for_log(buf, needle, want=1, timeout=2.0):
         _t.sleep(0.02)
 
 
+class SpeedFixTests(unittest.TestCase):
+    """Quota fast-fail, in-place 400 degrade, and the tiny RAM caches."""
+
+    def test_429_individual_quota_fails_fast_without_sleeping(self):
+        calls = []
+
+        def fake_stream(path, body_bytes, headers=None, timeout=180):
+            calls.append(1)
+            raise urllib.error.HTTPError(
+                "https://example.invalid", 429, "Too Many Requests", {},
+                io.BytesIO(b'{"error":{"code":429,"status":"RESOURCE_EXHAUSTED",'
+                           b'"details":[{"reason":"QUOTA_EXHAUSTED",'
+                           b'"message":"Individual quota reached"}]}}'),
+            )
+
+        with mock.patch.object(bridge, "get_access_token", return_value="t"), \
+             mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream), \
+             mock.patch.object(bridge.time, "sleep") as sleep:
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                bridge.call_upstream(b"{}")
+        self.assertEqual(len(calls), 1)  # no second attempt against a spent quota
+        sleep.assert_not_called()
+        self.assertIn(b"Individual quota reached", caught.exception.read())
+
+    def test_429_resource_exhausted_still_retries(self):
+        calls = []
+
+        def fake_stream(path, body_bytes, headers=None, timeout=180):
+            calls.append(1)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(
+                    "https://example.invalid", 429, "Too Many Requests",
+                    {"Retry-After": "0"},
+                    io.BytesIO(b'{"error":{"status":"RESOURCE_EXHAUSTED",'
+                               b'"message":"The model is overloaded, try again."}}'),
+                )
+            return "ok"
+
+        with mock.patch.object(bridge, "get_access_token", return_value="t"), \
+             mock.patch.object(bridge, "_cloud_stream", side_effect=fake_stream), \
+             mock.patch.object(bridge.time, "sleep") as sleep:
+            self.assertEqual(bridge.call_upstream(b"{}"), "ok")
+        self.assertEqual(len(calls), 2)
+        sleep.assert_called_once()
+
+    def test_400_thought_signature_degrades_in_place_without_rebuilding(self):
+        payloads = []
+
+        def fake_upstream(body_bytes, timeout=180, headers=None, meta=None):
+            payloads.append(body_bytes)
+            if len(payloads) == 1:
+                raise urllib.error.HTTPError(
+                    "https://example.invalid", 400, "Bad Request", {},
+                    io.BytesIO(b'{"error":{"code":400,"status":"INVALID_ARGUMENT",'
+                               b'"message":"missing thought_signature"}}'),
+                )
+            return io.BytesIO(
+                b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},'
+                b'"finishReason":"STOP"}]}}\n\n')
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        raw = json.dumps({
+            "model": "gemini-4-neon-high",
+            "stream": False,
+            "session_id": "sess-degrade",
+            "messages": [
+                {"role": "user", "content": "run ping"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "call_x", "type": "function",
+                     "function": {"name": "ping", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_x", "content": "{}"},
+            ],
+        }).encode()
+        srv = bridge.ThreadingHTTPServerAll(("127.0.0.1", 0), bridge.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        real_build = bridge.build_request
+        try:
+            with mock.patch.object(bridge, "_CONV_DB", os.path.join(tmp.name, "conv.db")), \
+                 mock.patch.object(bridge, "_api_key", return_value=""), \
+                 mock.patch.object(bridge, "call_upstream", side_effect=fake_upstream), \
+                 mock.patch.object(bridge, "build_request", side_effect=real_build) as build:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    conn.request("POST", "/v1/chat/completions", body=raw,
+                                 headers={"Content-Type": "application/json",
+                                          "Content-Length": str(len(raw))})
+                    resp = conn.getresponse()
+                    out = json.loads(resp.read())
+                finally:
+                    conn.close()
+                self.assertEqual(
+                    bridge._conv_db().execute("SELECT SUM(step) FROM conv").fetchone()[0], 1)
+            self.assertEqual(resp.status, 200, out)
+            self.assertEqual(out["choices"][0]["message"]["content"], "ok")
+            self.assertEqual(len(payloads), 2)
+            self.assertEqual(build.call_count, 1)  # degraded in place, not rebuilt
+            self.assertIn("Ran tool ping", payloads[1].decode())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_api_key_is_read_once_until_the_file_changes(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "api_key")
+        with open(path, "w") as f:
+            f.write("k1\n")
+        with mock.patch.object(bridge, "CONFIG_DIR", tmp.name), \
+             mock.patch.dict(os.environ, {"AGY_BRIDGE_API_KEY": ""}, clear=False):
+            self.assertEqual(bridge._api_key(), "k1")
+            with mock.patch("builtins.open", side_effect=AssertionError("re-read key")) as opened:
+                self.assertEqual(bridge._api_key(), "k1")   # served from RAM
+            opened.assert_not_called()
+            with open(path, "w") as f:
+                f.write("k2\n")
+            os.utime(path, (time.time() + 5, time.time() + 5))
+            self.assertEqual(bridge._api_key(), "k2")       # mtime change re-reads
+
+    def test_token_estimation_skips_messages_when_usage_reports_counts(self):
+        class Untouchable(dict):
+            def get(self, key, default=None):
+                raise AssertionError("messages re-stringified despite usageMetadata")
+
+        pt, ct = bridge._est_tokens(
+            {"promptTokenCount": 7, "candidatesTokenCount": 2},
+            [Untouchable(role="user", content="hi")], "abcdefgh")
+        self.assertEqual((pt, ct), (7, 2))
+
+    def test_token_estimation_falls_back_when_usage_omits_counts(self):
+        pt, ct = bridge._est_tokens({}, [{"role": "user", "content": "abcdefgh"}], "abcdefgh")
+        self.assertEqual((pt, ct), (2, 2))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -230,6 +230,7 @@ def _sig_db():
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=NORMAL")
         con.execute("CREATE TABLE IF NOT EXISTS sigs (id TEXT PRIMARY KEY, sig TEXT NOT NULL, ts REAL NOT NULL)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_sigs_ts ON sigs(ts)")
         con.commit()
     except Exception:
         con.close()
@@ -856,7 +857,9 @@ class _SidecarUnavailable(RuntimeError):
 
 
 def _sidecar_path():
-    """AGY_BRIDGE_SIDECAR, else sidecar/agy-sidecar next to the repo, else PATH."""
+    """AGY_BRIDGE_SIDECAR, else sidecar/agy-sidecar next to the repo, else PATH.
+    Deliberately uncached: tests/test_transport.py::TestSidecarPath pins per-call
+    freshness, and a process-lifetime memo makes test_path_lookup_last fail."""
     env = (os.environ.get("AGY_BRIDGE_SIDECAR") or "").strip()
     if env:
         return env if os.path.isfile(env) and os.access(env, os.X_OK) else None
@@ -1118,6 +1121,12 @@ def _cloud_stream(path, body_bytes, headers=None, timeout=180):
         raise urllib.error.HTTPError(f"https://{HOST}{path}", resp.status, resp.reason, resp.headers, io.BytesIO(raw))
     return _PooledResponse(conn, resp)
 
+def _quota_exhausted(body):
+    """True only for account-level quota: a transient RESOURCE_EXHAUSTED must retry."""
+    low = (body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body)).lower()
+    return "individual quota reached" in low or "quota_exhausted" in low
+
+
 def _retry_after(headers, default=1.0, cap=10.0):
     try:
         raw = headers.get("Retry-After") if headers else None
@@ -1156,6 +1165,15 @@ def call_upstream(body_bytes, timeout=180, headers=None, meta=None):
                 _invalidate_token(at)
                 continue
             if e.code == 429 and attempt == 0:
+                quota = False
+                try:
+                    quota = _quota_exhausted(e.read())
+                    if hasattr(e.fp, "seek"):
+                        e.fp.seek(0)  # the caller still logs this body
+                except Exception:
+                    pass
+                if quota:
+                    raise  # account quota is spent: sleeping 1-10s cannot help
                 try:
                     e.close()
                 except Exception:
@@ -1461,6 +1479,51 @@ def _conversation_id(params, messages):
 _CONV_DB = os.path.join(CONFIG_DIR, "conversations.db")
 _CONV_LOCK = threading.Lock()
 _CONV_MAX = 1000
+_CONV_PRUNE_EVERY = 6 * 3600
+_CONV_PRUNE_AT = 0.0
+_CONV_CONN = None
+_CONV_CONN_PATH = None
+
+
+def _conv_db():
+    """One WAL connection per process, mirroring _sig_db().
+
+    A connect + CREATE TABLE + 2 DELETEs per turn was the bridge's hottest
+    fixed cost; the prune now runs at most once every 6h.
+    """
+    global _CONV_CONN, _CONV_CONN_PATH
+    if _CONV_CONN is not None and _CONV_CONN_PATH == _CONV_DB:
+        return _CONV_CONN
+    if _CONV_CONN is not None:
+        try:
+            _CONV_CONN.close()
+        except Exception:
+            pass
+        _CONV_CONN = None
+    os.makedirs(os.path.dirname(_CONV_DB) or ".", exist_ok=True)
+    con = sqlite3.connect(_CONV_DB, timeout=5, check_same_thread=False)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute("""CREATE TABLE IF NOT EXISTS conv(
+            key TEXT PRIMARY KEY, cascade TEXT, trajectory TEXT, step INTEGER,
+            last_execution_id TEXT, used_claude INTEGER, updated REAL)""")
+        con.commit()
+    except Exception:
+        con.close()
+        raise
+    _CONV_CONN = con
+    _CONV_CONN_PATH = _CONV_DB
+    return _CONV_CONN
+
+
+def _conv_prune(con, now):
+    """Age/size prune; caller holds _CONV_LOCK and commits."""
+    global _CONV_PRUNE_AT
+    _CONV_PRUNE_AT = now
+    con.execute("DELETE FROM conv WHERE updated < ?", (now - 30 * 86400,))
+    con.execute("DELETE FROM conv WHERE key NOT IN "
+                "(SELECT key FROM conv ORDER BY updated DESC LIMIT ?)", (_CONV_MAX,))
 
 
 def _is_claude(model):
@@ -1477,32 +1540,25 @@ def conv_turn(key, model):
     now = time.time()
     try:
         with _CONV_LOCK:
-            conn = sqlite3.connect(_CONV_DB, timeout=5)
-            try:
-                conn.execute("""CREATE TABLE IF NOT EXISTS conv(
-                    key TEXT PRIMARY KEY, cascade TEXT, trajectory TEXT, step INTEGER,
-                    last_execution_id TEXT, used_claude INTEGER, updated REAL)""")
-                row = conn.execute(
-                    "SELECT cascade, trajectory, step, last_execution_id, used_claude "
-                    "FROM conv WHERE key=?", (key,)).fetchone()
-                if row:
-                    cascade, trajectory, step, prev_exec, seen = row
-                else:
-                    cascade, trajectory, step, prev_exec, seen = (
-                        str(uuid.uuid4()), str(uuid.uuid4()), 0, None, 0)
-                step += 1
-                this_exec = str(uuid.uuid4())
-                seen = 1 if (seen or _is_claude(model)) else 0
-                conn.execute(
-                    "INSERT OR REPLACE INTO conv(key,cascade,trajectory,step,"
-                    "last_execution_id,used_claude,updated) VALUES(?,?,?,?,?,?,?)",
-                    (key, cascade, trajectory, step, this_exec, seen, now))
-                conn.execute("DELETE FROM conv WHERE updated < ?", (now - 30 * 86400,))
-                conn.execute("DELETE FROM conv WHERE key NOT IN "
-                             "(SELECT key FROM conv ORDER BY updated DESC LIMIT ?)", (_CONV_MAX,))
-                conn.commit()
-            finally:
-                conn.close()
+            conn = _conv_db()
+            row = conn.execute(
+                "SELECT cascade, trajectory, step, last_execution_id, used_claude "
+                "FROM conv WHERE key=?", (key,)).fetchone()
+            if row:
+                cascade, trajectory, step, prev_exec, seen = row
+            else:
+                cascade, trajectory, step, prev_exec, seen = (
+                    str(uuid.uuid4()), str(uuid.uuid4()), 0, None, 0)
+            step += 1
+            this_exec = str(uuid.uuid4())
+            seen = 1 if (seen or _is_claude(model)) else 0
+            conn.execute(
+                "INSERT OR REPLACE INTO conv(key,cascade,trajectory,step,"
+                "last_execution_id,used_claude,updated) VALUES(?,?,?,?,?,?,?)",
+                (key, cascade, trajectory, step, this_exec, seen, now))
+            if now - _CONV_PRUNE_AT > _CONV_PRUNE_EVERY:
+                _conv_prune(conn, now)
+            conn.commit()
         return {"cascade": cascade, "trajectory": trajectory, "step": step,
                 "last_execution_id": prev_exec or this_exec, "used_claude": bool(seen)}
     except Exception as e:
@@ -1608,6 +1664,19 @@ def _usage_int(usage_meta, key, default):
     val = usage_meta.get(key)
     return default if val is None or val == "" else int(val)
 
+
+def _est_tokens(usage_meta, messages, final_content):
+    """usageMetadata wins; the local estimate (and its messages walk) is only
+    paid for the counts upstream omitted."""
+    pt = _usage_int(usage_meta, "promptTokenCount", None)
+    ct = _usage_int(usage_meta, "candidatesTokenCount", None)
+    if pt is None:
+        pt = sum(len(str(m.get("content") or "")) for m in (messages or [])) // 4
+    if ct is None:
+        ct = max(1, len(final_content) // 4)
+    return pt, ct
+
+
 def _finish_reason(finish, tool_calls):
     if tool_calls:
         return "tool_calls"
@@ -1616,17 +1685,34 @@ def _finish_reason(finish, tool_calls):
     return "stop"
 
 
+_API_KEY_CACHE = {"sig": None, "key": ""}
+
+
 def _api_key():
+    """Authorization is re-checked per request, so read state/api_key only when
+    its (mtime_ns, size) moves, the same way _token_key() avoids re-reads."""
     key = os.environ.get("AGY_BRIDGE_API_KEY", "").strip()
     if key:
         return key
+    path = os.path.join(CONFIG_DIR, "api_key")
     try:
-        with open(os.path.join(CONFIG_DIR, "api_key")) as f:
-            return f.read().strip()
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
     except FileNotFoundError:
         return ""
     except OSError:
         return None
+    if _API_KEY_CACHE["sig"] == sig:
+        return _API_KEY_CACHE["key"]
+    try:
+        with open(path) as f:
+            key = f.read().strip()
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+    _API_KEY_CACHE.update(sig=sig, key=key)
+    return key
 
 
 def _authorized(handler):
@@ -1770,13 +1856,9 @@ class Handler(BaseHTTPRequestHandler):
             # turn survives instead of hard-failing and triggering a model fallback.
             if e.code == 400 and "thought_signature" in err:
                 try:
-                    req2 = build_request(model, body.get("messages") or [], body.get("tools"),
-                                         body.get("tool_choice"), stream, None, params=body,
-                                         project=project, user_prompt_id=prompt_id,
-                                         conversation_id=conv, turn=turn)
-                    _degrade_tool_parts(req2)
+                    _degrade_tool_parts(req)  # in place: a rebuild re-runs conv_turn
                     logerr("retrying with degraded tool parts (unsigned history)")
-                    payload = json.dumps(req2, separators=(",", ":")).encode()
+                    payload = json.dumps(req, separators=(",", ":")).encode()
                     resp = call_upstream(payload, meta=meta)
                 except urllib.error.HTTPError as e2:
                     with _STATS_LOCK:
@@ -1902,10 +1984,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
             final_content = "".join(full_text)
-            _est_pt = sum(len(str(m.get("content") or "")) for m in (body.get("messages") or [])) // 4
-            _est_ct = max(1, len(final_content) // 4)
-            _pt = _usage_int(usage_meta, "promptTokenCount", _est_pt)
-            _ct = _usage_int(usage_meta, "candidatesTokenCount", _est_ct)
+            _pt, _ct = _est_tokens(usage_meta, body.get("messages"), final_content)
             _cached = _usage_int(usage_meta, "cachedContentTokenCount", 0)
             _thoughts = _usage_int(usage_meta, "thoughtsTokenCount", 0)
             _usage_obj = {
