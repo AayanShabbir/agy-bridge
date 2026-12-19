@@ -76,7 +76,7 @@ STATIC_MODELS = ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium
 MODELS = list(STATIC_MODELS)  # fallback; replaced by the live upstream catalog
 MODELS_REFRESH_S = 6 * 3600
 _MODELS_LOCK = threading.Lock()
-CATALOG_PREFIXES = ("gemini-3.8-flash", "claude-sonnet-5-5", "claude-opus-5-5", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon")
+CATALOG_PREFIXES = ("gemini-3.8-flash", "claude-sonnet-5-5", "claude-opus-5-5", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium")
 
 def catalog_id_allowed(mid):
     """Picker/catalog allowlist. Unlisted request ids still pass through to upstream."""

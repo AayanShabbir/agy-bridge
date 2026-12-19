@@ -21,7 +21,7 @@ class IdentityTests(unittest.TestCase):
 
     def test_default_ua_is_app_shaped(self):
         ua = identity.user_agent({})
-        self.assertTrue(ua.startswith("antigravity/hub/2.40.0"), ua)
+        self.assertTrue(ua.startswith("antigravity/hub/2.42.0"), ua)
         self.assertIn("aidev_client", ua)
         self.assertIn("darwin", ua)
 
@@ -235,6 +235,6 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(lab["used_non_gemini_model"], "false")
 
 def test_user_agent_matches_the_wire_capture_exactly():
-    # Captured from the 2.40.0 client; the build token is a literal in its binary.
+    # 2.42.0 build token from language_server build metadata (changelist 1047352452).
     assert identity.user_agent({}) == (
-        "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64; cl=1042482837)")
+        "antigravity/hub/2.42.0 (aidev_client; os_type=darwin; arch=arm64; cl=1047352452)")

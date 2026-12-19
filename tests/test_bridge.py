@@ -1889,6 +1889,12 @@ def _wait_for_log(buf, needle, want=1, timeout=2.0):
         _t.sleep(0.02)
 
 
+class CatalogAllowlistTests(unittest.TestCase):
+    def test_gemini_helium_is_in_the_catalog_allowlist(self):
+        self.assertTrue(bridge.catalog_id_allowed("gemini-helium-high"),
+                        "catalog_id_allowed('gemini-helium-high') is False")
+
+
 class SpeedFixTests(unittest.TestCase):
     """Quota fast-fail, in-place 400 degrade, and the tiny RAM caches."""
 

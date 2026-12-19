@@ -110,3 +110,19 @@ Residual differences after the change, and why:
 
 Not captured, still open: values of `inbound_edges` (2.2 KB of graph state) and
 the 18 tool declarations, which are agent-session state rather than protocol.
+
+## 2.42.0 parity update (read-only binary evidence)
+
+- Installed app plist: `CFBundleShortVersionString` and `CFBundleVersion` are both
+  `2.42.0`.
+- `Contents/Resources/bin/language_server` build metadata names `changelist
+  1047352452 with baseline 1046641005` (`//depot/branches/antigravity_web_release_branch/1046641005.1`).
+  The literal `1047352452` occurs 5x in the binary (same count the 2.40.0 token
+  `1042482837` had); `1042482837` occurs 0x. The `cl=%d` format string is still
+  present. `identity.py` defaults are now `2.42.0` / `1047352452`.
+- `Contents/Resources/app.asar` contains `1045654436` only in a `computeriface`
+  comment; it is not the hub UA token.
+- `"gemini-helium"` was added to `CATALOG_PREFIXES` to match the live bridge.
+- Capture gap: no live MITM capture of a 2.42.0 request was performed. The
+  `cl=1047352452` value is taken from binary build metadata, not observed on the
+  wire.
