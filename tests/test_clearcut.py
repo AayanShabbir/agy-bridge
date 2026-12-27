@@ -46,6 +46,9 @@ def _strs(fields, skip=()):
 
 
 class LogRequestTests(unittest.TestCase):
+    def setUp(self):
+        clearcut.reset()
+
     def test_field_tags_and_values(self):
         raw = clearcut.encode_log_request(
             [{"type": "LS_BINARY_STARTUP", "extra": {"durationMs": 30}, "time_ms": 111}],
@@ -75,13 +78,21 @@ class LogRequestTests(unittest.TestCase):
         })
         self.assertEqual([(f, v) for f, w, v in ext if w == 0], [(24, 1)])
         meta = walk([v for f, w, v in ext if f == 6][0])
-        self.assertEqual([f for f, w, v in meta], [1, 2, 4])
-        self.assertEqual(meta[0][2].decode(), "LS_BINARY_STARTUP")
-        extra = walk(meta[1][2])
-        self.assertEqual(extra[0], (1, 2, b"durationMs"))
-        self.assertEqual(extra[1], (2, 2, b"30"))
-        self.assertEqual(extra[2], (3, 0, 30))
-        runtime = walk(meta[2][2])
+        self.assertEqual(meta[0], (1, 2, b"LS_BINARY_STARTUP"))
+        extras = {}
+        for f, w, v in meta:
+            if f == 2:
+                kv = walk(v)
+                key = kv[0][2].decode()
+                val = kv[1][2].decode() if len(kv) > 1 and kv[1][0] == 2 else None
+                extras[key] = val
+        self.assertEqual(extras["durationMs"], "30")
+        self.assertEqual(extras["subclientType"], "hub")
+        self.assertEqual(extras["ideName"], "antigravity")
+        self.assertEqual(extras["machineId"], "")
+        self.assertEqual(extras["installation_id"], clearcut.device.load()["installation_id"])
+        self.assertEqual(extras["antigravity_ide_installation_id"], extras["installation_id"])
+        runtime = walk(meta[-1][2])
         self.assertEqual(_strs(runtime), {
             1: "electron",
             3: "desktop",
@@ -103,13 +114,14 @@ class LogRequestTests(unittest.TestCase):
         clearcut.note_account({"currentTier": {"id": "free"}, "paidTier": {"id": "pro"}})
         clearcut.note_account({"regionCode": "CA"})
         clearcut.note_startup()
-        self.assertEqual(
-            [e["type"] for e in clearcut._QUEUE],
-            ["hub_store_load_succeeded", "hub_store_load_succeeded", "hub_store_load_succeeded",
-             "LS_BINARY_STARTUP", "summaries_store_subscribe_called"])
-        self.assertEqual(clearcut._QUEUE[0]["extra"], {"file_type": "app_state"})
-        self.assertEqual(clearcut._QUEUE[1]["extra"], {"file_type": "user_config"})
-        self.assertEqual(clearcut._QUEUE[2]["extra"], {})
+        names = [e["type"] for e in clearcut._QUEUE]
+        self.assertEqual(names[:3], ["hub_store_load_succeeded"] * 3)
+        self.assertEqual(names[3:], [
+            "summary_store_reconcile", "LS_BINARY_STARTUP",
+            "summaries_store_subscribe_called", "summaries_store_lock_slow_acquisition"])
+        self.assertEqual(clearcut._QUEUE[0]["extra"]["file_type"], "app_state")
+        self.assertEqual(clearcut._QUEUE[1]["extra"]["file_type"], "user_config")
+        self.assertIn("installation_id", clearcut._QUEUE[2]["extra"])
         bodies = []
 
         def post(body, headers):
@@ -130,6 +142,50 @@ class LogRequestTests(unittest.TestCase):
         clearcut.flush(lambda body, headers: bodies.append(body) or 200, token="t")
         self.assertEqual(sum(1 for f, w, v in walk(bodies[0]) if f == 3), 200)
         self.assertEqual(clearcut.pending(), 1)
+        clearcut.reset()
+
+    def test_experiment_config_field_36(self):
+        clearcut.reset()
+        raw = clearcut.encode_log_request(
+            [{"type": "conversation_new", "extra": {}, "time_ms": 1}], 2)
+        ext = walk(walk(walk(raw)[2][2])[1][2])
+        self.assertNotIn(36, [f for f, w, v in ext])
+        clearcut.set_experiments([
+            {"name": "flag_on", "boolValue": True},
+            {"name": "flag_off", "boolValue": False},
+            {"name": "n", "intValue": "12"},
+        ])
+        raw = clearcut.encode_log_request(
+            [{"type": "conversation_new", "extra": {}, "time_ms": 1}], 2)
+        ext = walk(walk(walk(raw)[2][2])[1][2])
+        fields = [f for f, w, v in ext]
+        self.assertEqual(fields.index(36) + 1, fields.index(6))
+        variants = walk([v for f, w, v in ext if f == 36][0])
+        self.assertEqual(len(variants), 3)
+        first = walk(variants[0][2])
+        self.assertIn((5, 2, b"flag_on"), first)
+        self.assertIn((2, 2, b"true"), first)
+        self.assertIn((7, 0, 2), first)
+        second = walk(variants[1][2])
+        self.assertIn((6, 0, 1), second)
+
+    def test_new_conversation_and_send_events(self):
+        clearcut.reset()
+        clearcut.note_new_conversation(first=True)
+        names = [e["type"] for e in clearcut._QUEUE]
+        self.assertEqual(names, [
+            "conversation_new", "AGENT_MANAGER_NEW_WORKSPACE_CONVERSATION",
+            "PROJECT_RESOURCES_FINALIZED", "CASCADE_CONVERSATION_STARTED",
+            "conversation_load_completed", "conversation_title_generation"])
+        clearcut.reset()
+        clearcut.note_new_conversation(first=False)
+        names = [e["type"] for e in clearcut._QUEUE]
+        self.assertNotIn("conversation_load_completed", names)
+        clearcut.reset()
+        clearcut.note_user_request(model_changed=True, model="gemini-4-neon-high")
+        self.assertEqual([e["type"] for e in clearcut._QUEUE],
+                         ["model_changed", "SEND_USER_CASCADE_MESSAGE_LATENCY",
+                          "CASCADE_MESSAGE_SENT"])
         clearcut.reset()
 
 

@@ -10,6 +10,7 @@ if _HERE not in sys.path:
 
 import agy_bridge  # noqa: E402
 import companion  # noqa: E402
+import identity  # noqa: E402
 
 
 def main():
@@ -20,6 +21,7 @@ def main():
     threading.Thread(target=agy_bridge.refresh_models, daemon=True).start()
     threading.Thread(target=agy_bridge._models_loop, daemon=True).start()
     threading.Thread(target=agy_bridge.sig_prune, daemon=True).start()
+    threading.Thread(target=identity.refresh_installed_version, daemon=True).start()
     companion.start()
     srv.serve_forever()
 

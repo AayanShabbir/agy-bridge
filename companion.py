@@ -4,6 +4,7 @@ Best-effort. Failures are logged and never raised. HTTP 403 TOS_VIOLATION stops 
 """
 import json
 import os
+import random
 import threading
 import time
 import urllib.error
@@ -32,6 +33,8 @@ TITLE_INSTRUCTION = (
 _LOCK = threading.Lock()
 _DEAD = False
 _RUNNING = False
+_FIRST_CONV = {"done": False}
+_MODEL_LAST = {"model": None}
 
 
 class Stopped(Exception):
@@ -121,6 +124,14 @@ def _step(http, method, url, payload=None, project=None):
             url.endswith(":loadCodeAssist") or url.endswith(":fetchUserInfo")):
         import clearcut
         clearcut.note_account(body)
+    elif status and status < 400 and isinstance(body, dict):
+        import clearcut
+        if url.endswith(":listExperiments") and isinstance(body.get("flags"), list):
+            clearcut.set_experiments(body.get("flags"))
+        elif url == FETCH_CONFIG and isinstance(body.get("experimentConfig"), dict):
+            flags = body["experimentConfig"].get("experimentFlags")
+            if isinstance(flags, list):
+                clearcut.set_experiments(flags)
     return status, body
 
 
@@ -287,6 +298,31 @@ def title_request(cascade, messages, project=None):
             agy_bridge.logerr(f"title checkpoint: {e}")
 
     threading.Thread(target=go, name="agy-title", daemon=True).start()
+
+
+def take_new_conversation():
+    """Note a new conversation in clearcut; True for the first one this process."""
+    import clearcut
+    first = not _FIRST_CONV["done"]
+    _FIRST_CONV["done"] = True
+    clearcut.note_new_conversation(first=first)
+
+
+def note_send_events(model=None):
+    """Send events land 245-255 ms after the title request, like the app's timer."""
+    changed = model is not None and model != _MODEL_LAST["model"]
+    if model is not None:
+        _MODEL_LAST["model"] = model
+    if not _RUNNING or _dead() or not _enabled():
+        return
+
+    def go():
+        import clearcut
+        time.sleep(random.uniform(0.245, 0.255))
+        if not _dead():
+            clearcut.note_user_request(model_changed=changed, model=model or "")
+
+    threading.Thread(target=go, name="agy-send-events", daemon=True).start()
 
 
 def write_trajectory_acl(trajectory_id):

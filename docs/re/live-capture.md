@@ -187,11 +187,30 @@ and transport are unchanged):
   and ALPN `http/1.1`. ClientHello bytes are unchanged (verified against the
   previous sidecar capture), and the 32KB read buffer already matched.
 
+- PKCE login: `oauth_pkce.py --login [--out PATH]` (loopback S256, client from
+  `oauth_client.json`, token in the app's envelope shape, `--code` for headless
+  paste). Default output is `~/.gemini/accounts/pkce.json`, separate from the
+  active account file.
+- Installed version: `identity.refresh_installed_version()` reads the app plist
+  and the `language_server` changelist at bridge start and caches it in
+  `state/app_version.json`; UA/spacing follow the cache unless env overrides.
+- Device profile: `device.py` persists os/arch/user/app_data_dir/timezone/
+  installation_id in `state/device.json`.
+- Clearcut completeness: field 36 experiment config from listExperiments /
+  fetchConfig, common extras (subclientType, ideVersion, ideName, os,
+  installation_id x2), client_event_time_ms, summary_store_reconcile and lock
+  events, unique startup connection fields.
+- Session timing: new-conversation event set (conversation_new,
+  AGENT_MANAGER_NEW_WORKSPACE_CONVERSATION, PROJECT_RESOURCES_FINALIZED,
+  CASCADE_CONVERSATION_STARTED, conversation_load_completed first time,
+  conversation_title_generation) plus send events 245-255ms later
+  (model_changed on switch, SEND_USER_CASCADE_MESSAGE_LATENCY,
+  CASCADE_MESSAGE_SENT).
+
 Still open:
 
 - official tool schemas
-- OAuth PKCE provenance
-- clearcut field 36 / shared extras / full session event list
+- per-turn session event details (hook/execution token payloads, code-2 templates)
 - TOS is account-level policy, not request shape
 - the public 2.34 clone sends `streamGenerateContent` chunked; our 2.40 live
   capture saw Content-Length, so we keep Content-Length

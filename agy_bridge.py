@@ -1599,8 +1599,7 @@ def _notify_new_trajectory(trajectory, cascade=None, messages=None, project=None
         companion.write_trajectory_acl(trajectory)
         companion.title_request(cascade, messages, project=project)
         if companion._enabled() and companion._RUNNING and not companion._dead():
-            import clearcut
-            clearcut.enqueue("conversation_new")
+            companion.take_new_conversation()
     except Exception as e:
         logerr(f"trajectory acl: {e}")
 
@@ -1807,6 +1806,11 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
     types = credit_types if credit_types is not None else _credit_types()
     if types:
         body["enabledCreditTypes"] = types
+    try:
+        import companion
+        companion.note_send_events(model=upstream_model)
+    except Exception:
+        pass
     return body
 
 # ---- Response -> OpenAI chunks ----

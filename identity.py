@@ -7,6 +7,8 @@ import base64
 import hashlib
 import json
 import os
+import plistlib
+import re
 import sys
 import tempfile
 import threading
@@ -19,9 +21,95 @@ DEFAULT_APP_VERSION = "2.43.1"
 DEFAULT_BUILD = "1051944599"
 
 
-def app_build(env=None):
+APP_BUNDLE = "/Applications/Antigravity.app"
+_CHANGELIST_RE = re.compile(rb"changelist (\d+) with baseline")
+
+
+def _state_dir():
+    env = os.environ.get("AGY_BRIDGE_HOME")
+    return os.path.expanduser(env or os.path.join("~", ".config", "agy-bridge"))
+
+
+def _scan_changelist(path):
+    try:
+        with open(path, "rb") as f:
+            tail = b""
+            while True:
+                chunk = f.read(8 << 20)
+                if not chunk:
+                    return ""
+                m = _CHANGELIST_RE.search(tail + chunk)
+                if m:
+                    return m.group(1).decode()
+                tail = chunk[-64:]
+    except OSError:
+        return ""
+
+
+def detect_installed_version(bundle=APP_BUNDLE):
+    """Read the installed app's plist version and language_server changelist."""
+    try:
+        with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
+            version = str(plistlib.load(f).get("CFBundleShortVersionString") or "")
+    except Exception:
+        return {}
+    if not version:
+        return {}
+    build = _scan_changelist(os.path.join(bundle, "Contents", "Resources", "bin", "language_server"))
+    return {"version": version, "build": build}
+
+
+def refresh_installed_version(bundle=APP_BUNDLE):
+    """Detect the installed app and persist it for the next request/start."""
+    found = detect_installed_version(bundle)
+    if not found.get("version"):
+        return None
+    path = os.path.join(_state_dir(), "app_version.json")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(dict(found, checked_at=int(time.time())), f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return found
+
+
+def cached_installed_version():
+    try:
+        with open(os.path.join(_state_dir(), "app_version.json")) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def app_version(env=None):
+    """The app version used in the UA; installed-app cache wins when live."""
+    live = env is None
     env = os.environ if env is None else env
-    return (env.get("AGY_BRIDGE_BUILD") or DEFAULT_BUILD).strip()
+    v = (env.get("AGY_BRIDGE_APP_VERSION") or "").strip()
+    if v:
+        return v
+    if live:
+        c = (cached_installed_version().get("version") or "").strip()
+        if c:
+            return c
+    return DEFAULT_APP_VERSION
+
+
+def app_build(env=None):
+    live = env is None
+    env = os.environ if env is None else env
+    b = (env.get("AGY_BRIDGE_BUILD") or "").strip()
+    if b:
+        return b
+    if live:
+        c = (cached_installed_version().get("build") or "").strip()
+        if c:
+            return c
+    return DEFAULT_BUILD
 
 
 def spaced_json(env=None):
@@ -80,22 +168,16 @@ EXTRA_HEADERS = (
 ) + NEVER_SENT
 
 
-def app_version(env=None):
-    """The app version used in the UA (also the value of the never-sent x-host-ide-version)."""
-    env = os.environ if env is None else env
-    return (env.get("AGY_BRIDGE_APP_VERSION") or DEFAULT_APP_VERSION).strip()
-
-
 def user_agent(env=None):
     """Return the app-shaped User-Agent, overridable by AGY_BRIDGE_UA."""
     env = os.environ if env is None else env
     override = (env.get("AGY_BRIDGE_UA") or "").strip()
     if override:
         return override
-    version = (env.get("AGY_BRIDGE_APP_VERSION") or DEFAULT_APP_VERSION).strip()
+    version = app_version(env)
     if not version:
         return FALLBACK_UA
-    build = (env.get("AGY_BRIDGE_BUILD") or DEFAULT_BUILD).strip()
+    build = app_build(env)
     suffix = f"; cl={build}" if build else ""
     return f"antigravity/hub/{version} (aidev_client; os_type=darwin; arch=arm64{suffix})"
 

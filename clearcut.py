@@ -5,7 +5,9 @@ A 403 TOS_VIOLATION on the companion stops this loop too (companion._DEAD).
 """
 import threading
 import time
+import uuid
 
+import device
 import identity
 
 URL = "https://play.googleapis.com/log"
@@ -19,6 +21,8 @@ _QUEUE = []
 _TIER = ""
 _REGION = ""
 _STARTED = False
+_EXPERIMENTS = None  # None until a listExperiments/fetchConfig response arrives
+_BROWSER_SESSION = str(uuid.uuid4())
 
 
 def _varint(n):
@@ -72,9 +76,75 @@ def _runtime():
     return _sbytes(4, raw)
 
 
-def _metadata(event_type, extra):
+def _fmt_float(v):
+    s = f"{float(v):.15f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def _experiment_config():
+    """Field 36 bytes, or None when no experiment response has been seen yet."""
+    with _LOCK:
+        flags = None if _EXPERIMENTS is None else list(_EXPERIMENTS)
+    if flags is None:
+        return None
+    seen = {}
+    for flag in flags:
+        if isinstance(flag, dict) and flag.get("name"):
+            seen[flag["name"]] = flag
+    raw = b""
+    for name, flag in seen.items():
+        variant = _sstr(5, name)
+        boolv = flag.get("boolValue")
+        if isinstance(boolv, bool) and not boolv:
+            variant += _svar(6, 1)
+        variant += _svar(7, 2)
+        if isinstance(boolv, bool):
+            variant += _sstr(2, "true" if boolv else "false")
+        elif "intValue" in flag:
+            variant += _sstr(2, str(flag["intValue"]))
+        elif "floatValue" in flag:
+            variant += _sstr(2, _fmt_float(flag["floatValue"]))
+        elif isinstance(flag.get("stringValue"), str):
+            variant += _sstr(2, flag["stringValue"])
+        elif isinstance(flag.get("stringListValue"), dict):
+            import json
+            vals = flag["stringListValue"].get("values") or []
+            variant += _sbytes(3, json.dumps(vals, separators=(",", ":")).encode())
+        else:
+            variant += _sstr(2, "")
+        raw += _sbytes(6, variant)
+    return raw
+
+
+def set_experiments(flags):
+    """Cache the latest experiment flag list for field 36 (None = not loaded yet)."""
+    global _EXPERIMENTS
+    with _LOCK:
+        _EXPERIMENTS = [dict(f) for f in (flags or []) if isinstance(f, dict)]
+
+
+def _common_extra():
+    dev = device.load()
+    inst = dev.get("installation_id", "")
+    return {
+        "machineId": "",
+        "subclientType": "hub",
+        "environmentType": "",
+        "ideVersion": identity.app_version(),
+        "ideName": "antigravity",
+        "os": dev.get("os", "darwin"),
+        "installation_id": inst,
+        "antigravity_ide_installation_id": inst,
+    }
+
+
+def _metadata(event_type, extra, common=True):
     raw = _sstr(1, event_type)
-    for key, value in (extra or {}).items():
+    merged = {}
+    if common:
+        merged.update(_common_extra())
+    merged.update(extra or {})
+    for key, value in merged.items():
         if value is None:
             continue
         raw += _extra(key, value)
@@ -82,23 +152,27 @@ def _metadata(event_type, extra):
     return raw
 
 
-def _extension(event_type, extra, tier, region):
-    # Field 6 is last: the app writes this message in documented order, not numeric order.
-    return b"".join((
+def _extension(event_type, extra, tier, region, common=True):
+    dev = device.load()
+    exp = _experiment_config()
+    parts = [
         _sstr(16, "antigravity"),
         _sstr(17, identity.app_version()),
-        _sstr(18, "darwin"),
-        _sstr(19, "arm64"),
+        _sstr(18, dev.get("os", "darwin")),
+        _sstr(19, dev.get("arch", "arm64")),
         _sstr(22, tier or ""),
         _svar(24, 1),
         _sstr(25, region or ""),
         _sstr(27, "hub"),
-        _sbytes(6, _metadata(event_type, extra)),
-    ))
+    ]
+    if exp is not None:
+        parts.append(_sbytes(36, exp))
+    parts.append(_sbytes(6, _metadata(event_type, extra, common)))
+    return b"".join(parts)
 
 
 def _log_event(event, tier, region):
-    ext = _extension(event["type"], event.get("extra"), tier, region)
+    ext = _extension(event["type"], event.get("extra"), tier, region, event.get("common", True))
     return _svar(1, event["time_ms"]) + _sbytes(6, ext) + _svar(11, 5)
 
 
@@ -121,12 +195,13 @@ def _headers(token):
 
 def reset():
     """Test seam. Clears the queue and lets start() run again."""
-    global _TIER, _REGION, _STARTED
+    global _TIER, _REGION, _STARTED, _EXPERIMENTS
     with _LOCK:
         _QUEUE.clear()
         _TIER = ""
         _REGION = ""
         _STARTED = False
+        _EXPERIMENTS = None
 
 
 def pending():
@@ -134,11 +209,12 @@ def pending():
         return len(_QUEUE)
 
 
-def enqueue(event_type, extra=None, time_ms=None):
+def enqueue(event_type, extra=None, time_ms=None, common=True):
     event = {
         "type": event_type,
         "extra": dict(extra or {}),
         "time_ms": int(time.time() * 1000) if time_ms is None else int(time_ms),
+        "common": bool(common),
     }
     with _LOCK:
         if len(_QUEUE) >= _CAP:
@@ -164,12 +240,43 @@ def note_account(body):
 
 
 def note_startup():
-    """Cold-start names from the capture: three store loads, then LS and subscribe."""
-    enqueue("hub_store_load_succeeded", {"file_type": "app_state"})
-    enqueue("hub_store_load_succeeded", {"file_type": "user_config"})
-    enqueue("hub_store_load_succeeded")
-    enqueue("LS_BINARY_STARTUP", {"durationMs": _STARTUP_MS})
+    """Cold-start sequence: three store loads, reconcile, LS startup, subscribe, lock."""
+    dev = device.load()
+    inst = dev.get("installation_id", "")
+    ids = {"installation_id": inst, "antigravity_ide_installation_id": inst}
+    now = int(time.time() * 1000)
+    enqueue("hub_store_load_succeeded",
+            dict(ids, file_type="app_state", client_event_time_ms=now - 2), common=False)
+    enqueue("hub_store_load_succeeded",
+            dict(ids, file_type="user_config",
+                 auto_execution_policy="CASCADE_COMMANDS_AUTO_EXECUTION_PROCEED_IN_SANDBOX",
+                 client_event_time_ms=now - 1), common=False)
+    enqueue("hub_store_load_succeeded", dict(ids, client_event_time_ms=now), common=False)
+    enqueue("summary_store_reconcile", {
+        "client_event_time_ms": now, "duration_ms": 0, "outcome": "ok",
+        "rows": 0, "trigger": "startup", "pruned": 0})
+    enqueue("LS_BINARY_STARTUP", {"client_event_time_ms": now, "durationMs": _STARTUP_MS})
     enqueue("summaries_store_subscribe_called")
+    enqueue("summaries_store_lock_slow_acquisition", {
+        "client_event_time_ms": now, "operation": "flushBatch"})
+
+
+def note_new_conversation(first=False):
+    """Hub events the app queues before the first generation of a new conversation."""
+    for name in ("conversation_new", "AGENT_MANAGER_NEW_WORKSPACE_CONVERSATION",
+                 "PROJECT_RESOURCES_FINALIZED", "CASCADE_CONVERSATION_STARTED"):
+        enqueue(name)
+    if first:
+        enqueue("conversation_load_completed")
+    enqueue("conversation_title_generation")
+
+
+def note_user_request(model_changed=False, model=""):
+    """Send events queued just before a user request reaches the model."""
+    if model_changed:
+        enqueue("model_changed", {"model": model} if model else {})
+    enqueue("SEND_USER_CASCADE_MESSAGE_LATENCY")
+    enqueue("CASCADE_MESSAGE_SENT")
 
 
 def _take(n):
