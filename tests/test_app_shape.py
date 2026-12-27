@@ -1,5 +1,6 @@
 """Offline checks for app-shaped turn math, catalog metadata and the companion."""
 import hashlib
+import json
 import os
 import sys
 import unittest
@@ -11,6 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import agy_bridge as bridge  # noqa: E402
+import clearcut  # noqa: E402
 import companion  # noqa: E402
 import identity  # noqa: E402
 
@@ -163,10 +165,14 @@ class CompanionTests(unittest.TestCase):
         self.dead, self.running = companion._DEAD, companion._RUNNING
         companion._DEAD = False
         companion._RUNNING = False
+        self.mquery = list(bridge.MQUERY_MODEL_IDS)
+        clearcut.reset()
 
     def tearDown(self):
         companion._DEAD = self.dead
         companion._RUNNING = self.running
+        bridge.MQUERY_MODEL_IDS[:] = self.mquery
+        clearcut.reset()
 
     def test_schedule_order_and_intervals(self):
         calls = []
@@ -249,6 +255,177 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(seen["payload"], {"trajectoryId": "traj-1"})
         companion._RUNNING = False
         self.assertIsNone(companion.write_trajectory_acl("traj-2"))
+
+    def test_title_checkpoint_body(self):
+        companion._RUNNING = True
+        bridge.MQUERY_MODEL_IDS[:] = ["gemini-3.5-flash-lite"]
+        captured = {}
+
+        class Resp:
+            def read(self, n=65536):
+                captured["read"] = captured.get("read", 0) + 1
+                return b"" if captured["read"] > 1 else b"data: {}\n\n"
+
+            def close(self):
+                captured["closed"] = True
+
+        def stream(path, body, headers=None, timeout=180):
+            captured["path"] = path
+            captured["body"] = json.loads(body)
+            captured["headers"] = headers
+            return Resp()
+
+        class Immediate:
+            def __init__(self, target, name=None, daemon=None):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "draw a cat"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aaaa"}},
+            ]},
+        ]
+        with mock.patch.object(bridge, "_cloud_stream", stream), \
+             mock.patch.object(bridge, "get_access_token", return_value="tok"), \
+             mock.patch.object(companion.threading, "Thread", Immediate):
+            companion.title_request("cascade-1", msgs, project="aicode-consumers")
+        body = captured["body"]
+        self.assertEqual(captured["path"], "/v1internal:streamGenerateContent?alt=sse")
+        self.assertTrue(body["requestId"].startswith("checkpoint/"))
+        uuid.UUID(body["requestId"].split("/", 1)[1])
+        req = body["request"]
+        self.assertEqual(set(req), {"contents", "systemInstruction", "generationConfig", "sessionId"})
+        self.assertEqual(req["contents"], [{
+            "role": "user",
+            "parts": [
+                {"text": "draw a cat"},
+                {"inlineData": {"mimeType": "image/png", "data": "aaaa"}},
+            ],
+        }])
+        self.assertNotIn("<USER_REQUEST>", req["contents"][0]["parts"][0]["text"])
+        self.assertEqual(req["systemInstruction"], {
+            "role": "user", "parts": [{"text": companion.TITLE_INSTRUCTION}]})
+        self.assertEqual(len(companion.TITLE_INSTRUCTION), 520)
+        self.assertEqual(req["generationConfig"], {
+            "thinkingConfig": {"includeThoughts": True, "thinkingLevel": "LOW"}})
+        self.assertEqual(req["sessionId"], identity.session_id("cascade-1"))
+        self.assertEqual(body["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(body["userAgent"], "antigravity")
+        self.assertEqual(body["requestType"], "checkpoint")
+        self.assertEqual(body["project"], "aicode-consumers")
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer tok")
+        self.assertTrue(captured["closed"])
+
+    def test_title_skips_without_model_text_or_a_live_companion(self):
+        class Immediate:
+            def __init__(self, target, name=None, daemon=None):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        def boom(*_a, **_k):
+            raise AssertionError("sent")
+
+        msgs = [{"role": "user", "content": "hi"}]
+        with mock.patch.object(bridge, "_cloud_stream", boom), \
+             mock.patch.object(companion.threading, "Thread", Immediate):
+            companion._RUNNING = True
+            bridge.MQUERY_MODEL_IDS[:] = []
+            companion.title_request("c", msgs, project="p")
+            bridge.MQUERY_MODEL_IDS[:] = ["m"]
+            companion.title_request("c", [{"role": "user", "content": ""}], project="p")
+            companion.title_request("c", [{"role": "system", "content": "only"}], project="p")
+            companion._RUNNING = False
+            companion.title_request("c", msgs, project="p")
+            companion._RUNNING = True
+            companion._DEAD = True
+            companion.title_request("c", msgs, project="p")
+            companion._DEAD = False
+            with mock.patch.dict(os.environ, {"AGY_BRIDGE_COMPANION": "0"}):
+                companion.title_request("c", msgs, project="p")
+
+    def test_title_failure_is_logged(self):
+        companion._RUNNING = True
+        bridge.MQUERY_MODEL_IDS[:] = ["m"]
+
+        class Immediate:
+            def __init__(self, target, name=None, daemon=None):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        with mock.patch.object(bridge, "_cloud_stream", side_effect=OSError("nope")), \
+             mock.patch.object(bridge, "get_access_token", return_value="t"), \
+             mock.patch.object(bridge, "logerr") as log, \
+             mock.patch.object(companion.threading, "Thread", Immediate):
+            companion.title_request("c", [{"role": "user", "content": "hi"}], project="p")
+        self.assertTrue(any("title checkpoint" in str(c) for c in log.call_args_list))
+
+    def test_new_conversation_notifies_once(self):
+        key = "title-wire-" + uuid.uuid4().hex
+        msgs = [{"role": "user", "content": "hi"}]
+        with mock.patch.object(bridge, "_notify_new_trajectory") as note:
+            first = bridge.conv_turn(key, "gemini-4-hydrogen-high", messages=msgs, project="aicode-consumers")
+            bridge.conv_turn(key, "gemini-4-hydrogen-high", messages=msgs, project="aicode-consumers")
+        note.assert_called_once_with(first["trajectory"], first["cascade"], msgs, "aicode-consumers")
+
+    def test_clearcut_schedule_drop_and_tos(self):
+        companion._DEAD = False
+        clearcut.enqueue("LS_BINARY_STARTUP", {"durationMs": 7}, time_ms=5)
+        slept = []
+        codes = [500, 204]
+
+        def post(body, headers):
+            self.assertEqual(headers["Content-Type"], "application/octet-stream")
+            self.assertEqual(headers["Authorization"], "Bearer tok")
+            self.assertEqual(headers["User-Agent"], "Go-http-client/2.0")
+            self.assertEqual(headers["Accept-Encoding"], "gzip")
+            self.assertTrue(body)
+            return codes.pop(0)
+
+        clearcut.loop(slept.append, post, rounds=2, token="tok")
+        self.assertEqual(slept, [5, 5])
+        self.assertEqual(clearcut.pending(), 0)
+
+        clearcut.enqueue("conversation_new", time_ms=1)
+
+        def down(_body, _headers):
+            raise OSError("down")
+
+        self.assertEqual(clearcut.flush(down, token="t"), "kept")
+        self.assertEqual(clearcut.pending(), 1)
+        self.assertEqual(clearcut.flush(lambda _b, _h: 408, token="t"), "kept")
+        self.assertEqual(clearcut.flush(lambda _b, _h: 429, token="t"), "kept")
+        self.assertEqual(clearcut.flush(lambda _b, _h: 400, token="t"), "dropped")
+        self.assertEqual(clearcut.pending(), 0)
+
+        companion._DEAD = True
+        clearcut.enqueue("conversation_new", time_ms=2)
+        posts = []
+        clearcut.loop(lambda _s: None, lambda b, h: posts.append(b), rounds=3, token="t")
+        self.assertEqual(posts, [])
+        self.assertEqual(clearcut.pending(), 1)
+
+    def test_live_client_arms_clearcut_after_init(self):
+        with mock.patch("clearcut.note_startup") as note, mock.patch("clearcut.start") as start:
+            companion._start_clearcut(companion._http)
+            note.assert_called_once()
+            start.assert_called_once()
+            note.reset_mock()
+            start.reset_mock()
+            companion._start_clearcut(lambda *a, **k: None)
+            note.assert_not_called()
+            start.assert_not_called()
+            companion._DEAD = True
+            companion._start_clearcut(companion._http)
+            note.assert_not_called()
+            start.assert_not_called()
 
 
 if __name__ == "__main__":

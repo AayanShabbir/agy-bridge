@@ -1584,16 +1584,20 @@ def _is_claude(model):
     return "claude" in (model or "").lower()
 
 
-def _notify_new_trajectory(trajectory):
-    """Fire-and-forget ACL for a conversation the bridge has not seen before."""
+def _notify_new_trajectory(trajectory, cascade=None, messages=None, project=None):
+    """Fire-and-forget ACL, title checkpoint, and one clearcut name event."""
     try:
         import companion
         companion.write_trajectory_acl(trajectory)
+        companion.title_request(cascade, messages, project=project)
+        if companion._enabled() and companion._RUNNING and not companion._dead():
+            import clearcut
+            clearcut.enqueue("conversation_new")
     except Exception as e:
         logerr(f"trajectory acl: {e}")
 
 
-def conv_turn(key, model):
+def conv_turn(key, model, messages=None, project=None):
     """Advance one conversation and return its ids.
 
     The app keeps one cascade per conversation and its step index climbs every
@@ -1623,7 +1627,7 @@ def conv_turn(key, model):
                 _conv_prune(conn, now)
             conn.commit()
         if not row:
-            _notify_new_trajectory(trajectory)
+            _notify_new_trajectory(trajectory, cascade, messages, project)
         return {"cascade": cascade, "trajectory": trajectory, "step": step,
                 "last_execution_id": prev_exec or this_exec, "used_claude": bool(seen)}
     except Exception as e:
@@ -1742,7 +1746,7 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
     request["generationConfig"] = gc
     conv = conversation_id or _conversation_id(params, raw_messages)
     if turn is None:
-        turn = conv_turn(conv, upstream_model)
+        turn = conv_turn(conv, upstream_model, messages=raw_messages, project=project or PROJECT)
     cascade, trajectory, step = turn["cascade"], turn["trajectory"], turn["step"]
     # sessionId is fnv1a64 of the cascade id, confirmed by computing the captured value.
     request["sessionId"] = identity.session_id(cascade)
@@ -1948,7 +1952,7 @@ class Handler(BaseHTTPRequestHandler):
         print(f"REQ {req_num} model={model} stream={stream}", flush=True)
         msgs = body.get("messages") or []
         conv = _conversation_id(body, msgs)
-        turn = conv_turn(conv, MODEL_ALIASES.get(model, model))
+        turn = conv_turn(conv, MODEL_ALIASES.get(model, model), messages=msgs)
         # The app sets X-Aicode-Prompt-Id and derives prompt_id only on the BAIC leg
         # (model id business_licensed_enterprise); a consumer Gemini turn takes the
         # default CCPA branch and sends neither the header nor userPromptId.

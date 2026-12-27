@@ -165,11 +165,17 @@ and transport are unchanged):
   then polls nux / userinfo / experiments. A new conversation id fires
   `writeTrajectoryAcls` without blocking generation. HTTP 403 TOS_VIOLATION
   stops the loop.
+- Title checkpoint: the first turn of a new conversation also POSTs
+  `streamGenerateContent` with `requestType: checkpoint` (mquery model, unwrapped
+  first user text and inline images, fixed title instruction). The SSE body is
+  discarded. No model id, or no text and no image, skips it.
+- Clearcut: `clearcut.py` queues a short startup batch after init and
+  `conversation_new` per new conversation, then POSTs a protobuf `LogRequest`
+  (source 2747) to `https://play.googleapis.com/log` over HTTP/2 every 5s.
+  2xx and ordinary 4xx drop the batch; connection errors, 408, 429 and 5xx keep it.
 
 Still open:
 
-- clearcut telemetry upload
-- title checkpoint request
 - official tool schemas
 - system prompt identity
 - OAuth PKCE provenance
