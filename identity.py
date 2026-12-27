@@ -12,10 +12,10 @@ import tempfile
 import time
 import uuid
 
-DEFAULT_APP_VERSION = "2.42.0"
-# The 2.42.0 hub build token from language_server build metadata
-# ("changelist 1047352452 with baseline 1046641005"); the literal appears 5x.
-DEFAULT_BUILD = "1047352452"
+DEFAULT_APP_VERSION = "2.43.1"
+# The 2.43.1 hub build token from language_server build metadata
+# ("changelist 1051944599 with baseline 1049832763"); the literal appears 5x.
+DEFAULT_BUILD = "1051944599"
 FALLBACK_UA = "antigravity/cli/1.4.0 (aidev_client; os_type=darwin; arch=arm64)"
 PROMPT_ID_PREFIX = "antigravity/baic/prompt_id/v1"
 LABEL_PRODUCT_ID = "48c6cd67-05ce-4112-a170-ad8e0c7c136c"

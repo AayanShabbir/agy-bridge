@@ -126,3 +126,18 @@ the 18 tool declarations, which are agent-session state rather than protocol.
 - Capture gap: no live MITM capture of a 2.42.0 request was performed. The
   `cl=1047352452` value is taken from binary build metadata, not observed on the
   wire.
+
+
+## 2.43.1 parity update (read-only binary evidence)
+
+- Installed app plist: `CFBundleShortVersionString` and `CFBundleVersion` are both
+  `2.43.1` (bundle dated 2026-12-23).
+- `Contents/Resources/bin/language_server` build metadata names `changelist
+  1051944599 with baseline 1049832763` (`//depot/branches/antigravity_web_release_branch/1049832763.1`).
+  The literal `1051944599` occurs 5x in the binary (same count pattern as 2.40.0 and
+  2.42.0); both earlier tokens `1047352452` and `1042482837` occur 0x. `cl=%d`
+  is still present. `identity.py` defaults are now `2.43.1` / `1051944599`.
+- The request path string `/v1internal:streamGenerateContent` is still present.
+- Capture gap: no live MITM capture of a 2.43.1 request was performed. The
+  `cl=1051944599` value is taken from binary build metadata, not observed on the
+  wire.
