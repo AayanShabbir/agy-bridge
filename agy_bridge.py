@@ -24,6 +24,7 @@ OpenAI-compatible, SSE chunked. Thinking frames are exposed as a separate <thoug
 prefix only when asked (AGY_BRIDGE_THOUGHTS=1), otherwise skipped.
 """
 from collections import OrderedDict
+from datetime import datetime
 import atexit, base64, gzip, hashlib, hmac, http.client, importlib.util, io, ipaddress, json, os, re, shutil, socket, sqlite3, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -76,6 +77,9 @@ STATIC_MODELS = ["gemini-4-argon", "gemini-4-argon-high", "gemini-4-argon-medium
 MODELS = list(STATIC_MODELS)  # fallback; replaced by the live upstream catalog
 MODELS_REFRESH_S = 6 * 3600
 _MODELS_LOCK = threading.Lock()
+# id -> {model_enum, max_output_tokens, model_provider}; same lifetime as MODELS.
+_CATALOG = {}
+MQUERY_MODEL_IDS = []
 CATALOG_PREFIXES = ("gemini-3.8-flash", "claude-sonnet-5-5", "claude-opus-5-5", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium")
 
 def catalog_id_allowed(mid):
@@ -133,8 +137,42 @@ def _project_loop():
         time.sleep(delay)
 
 
+def _catalog_entry(entry):
+    if not isinstance(entry, dict):
+        return None
+    cap = entry.get("maxOutputTokens")
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not cap:
+        cap = None
+    return {
+        "model_enum": entry.get("model") or "",
+        "max_output_tokens": int(cap) if cap else None,
+        "model_provider": entry.get("modelProvider") or "",
+    }
+
+
+def _catalog_meta(model_id):
+    with _MODELS_LOCK:
+        hit = _CATALOG.get(model_id)
+        return dict(hit) if hit else None
+
+
+def _provider_flags(provider):
+    """(used_claude, non_gemini) from modelProvider, or None when the catalog has none."""
+    p = (provider or "").upper()
+    if not p:
+        return None
+    if "ANTHROPIC" in p:
+        return True, True
+    if "GOOGLE" in p:
+        return False, False
+    return False, True
+
+
 def fetch_upstream_models():
-    """Model IDs AGY currently serves (fetchAvailableModels), image-only models excluded."""
+    """Model IDs AGY currently serves (fetchAvailableModels), image-only models excluded.
+
+    Also caches per-model enum, maxOutputTokens and modelProvider, plus mqueryModelIds.
+    """
     project = get_project()
     data = _cloud_post(
         "/v1internal:fetchAvailableModels",
@@ -142,13 +180,29 @@ def fetch_upstream_models():
         headers=identity.headers(get_access_token(), project, identity.request_id()),
         timeout=30,
     )
-    ids = {m for m in (data.get("models") or {})
-           if "image" not in m and not m.startswith(("chat_", "tab_"))}
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, dict):
+        models = {}
+    ids, meta = set(), {}
+    for mid, entry in models.items():
+        if not isinstance(mid, str) or "image" in mid or mid.startswith(("chat_", "tab_")):
+            continue
+        ids.add(mid)
+        parsed = _catalog_entry(entry)
+        if parsed:
+            meta[mid] = parsed
     if len(ids) < 3:
         raise RuntimeError(f"catalog too small ({len(ids)} ids)")
     ids |= set(MODEL_ALIASES)  # alias names clients already use stay listed
     ids |= set(STATIC_MODELS)
     ids = sorted(m for m in ids if catalog_id_allowed(m))
+    mquery = data.get("mqueryModelIds") if isinstance(data, dict) else None
+    if not isinstance(mquery, list):
+        mquery = []
+    with _MODELS_LOCK:
+        _CATALOG.clear()
+        _CATALOG.update(meta)
+        MQUERY_MODEL_IDS[:] = [x for x in mquery if isinstance(x, str)]
     return ids
 
 def refresh_models():
@@ -1530,6 +1584,15 @@ def _is_claude(model):
     return "claude" in (model or "").lower()
 
 
+def _notify_new_trajectory(trajectory):
+    """Fire-and-forget ACL for a conversation the bridge has not seen before."""
+    try:
+        import companion
+        companion.write_trajectory_acl(trajectory)
+    except Exception as e:
+        logerr(f"trajectory acl: {e}")
+
+
 def conv_turn(key, model):
     """Advance one conversation and return its ids.
 
@@ -1559,6 +1622,8 @@ def conv_turn(key, model):
             if now - _CONV_PRUNE_AT > _CONV_PRUNE_EVERY:
                 _conv_prune(conn, now)
             conn.commit()
+        if not row:
+            _notify_new_trajectory(trajectory)
         return {"cascade": cascade, "trajectory": trajectory, "step": step,
                 "last_execution_id": prev_exec or this_exec, "used_claude": bool(seen)}
     except Exception as e:
@@ -1568,10 +1633,72 @@ def conv_turn(key, model):
                 "last_execution_id": str(uuid.uuid4()), "used_claude": _is_claude(model)}
 
 
+def wrap_user_text(text, now=None):
+    """App wrapper around one plain user turn. `now` keeps tests off the clock."""
+    if not isinstance(text, str) or text.startswith("<USER_REQUEST>"):
+        return text
+    when = now if isinstance(now, datetime) else datetime.now().astimezone()
+    stamp = when.isoformat(timespec="seconds")
+    return (
+        "<USER_REQUEST>\n"
+        f"{text}\n"
+        "</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\n"
+        f"The current local time is: {stamp}.\n"
+        "</ADDITIONAL_METADATA>"
+    )
+
+
+def _plain_user_text(msg):
+    """Joined text when every part is text; None if the turn has images or tool results."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list) or not content:
+        return None
+    bits = []
+    for part in content:
+        if isinstance(part, str):
+            bits.append(part)
+            continue
+        if not isinstance(part, dict):
+            return None
+        if (part.get("type") in ("image_url", "input_image", "image", "tool_result", "function_response")
+                or "image_url" in part or "inlineData" in part):
+            return None
+        if part.get("type") not in (None, "text"):
+            return None
+        bits.append(part.get("text") or "")
+    return "\n".join(bits)
+
+
+def wrap_last_user_message(messages, now=None):
+    """Wrap only the last plain-text user message. Earlier turns and images stay as sent."""
+    if not messages:
+        return messages
+    idx = None
+    for i, msg in enumerate(messages):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            idx = i
+    if idx is None:
+        return messages
+    text = _plain_user_text(messages[idx])
+    if text is None or text.startswith("<USER_REQUEST>"):
+        return messages
+    out = list(messages)
+    new = dict(messages[idx])
+    new["content"] = wrap_user_text(text, now=now)
+    out[idx] = new
+    return out
+
+
 def build_request(model, messages, tools, tool_choice, stream, request_id, params=None, project=None,
                   continuation_token=None, user_prompt_id=None, credit_types=None, conversation_id=None,
-                  turn=None):
-    contents, system_parts, cc_tools = map_messages(messages, tools, tool_choice, model=model)
+                  turn=None, now=None):
+    raw_messages = messages
+    # Conversation id is a digest of the first turn; wrap after that so the clock cannot split a session.
+    mapped = wrap_last_user_message(raw_messages, now=now) if raw_messages else raw_messages
+    contents, system_parts, cc_tools = map_messages(mapped or [], tools, tool_choice, model=model)
     request = {"contents": contents}
     if system_parts:
         request["systemInstruction"] = {"role": "user", "parts": [{"text": "\n\n".join(system_parts)}]}
@@ -1605,27 +1732,45 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
     elif isinstance(stop, list) and stop:
         gc["stopSequences"] = [x for x in stop if isinstance(x, str)][:5]
     upstream_model = MODEL_ALIASES.get(model, model)
-    # The app caps its own turns at 262144 output tokens (live capture). Only for
-    # Gemini: the value is the app's own, not a client budget, so it never
-    # truncates a caller's answer.
-    if upstream_model.startswith("gemini") and "maxOutputTokens" not in gc:
+    meta = _catalog_meta(upstream_model) or {}
+    # Catalog maxOutputTokens wins. Otherwise the live-capture 262144 cap, Gemini only.
+    cap = meta.get("max_output_tokens")
+    if cap:
+        gc["maxOutputTokens"] = int(cap)
+    elif upstream_model.startswith("gemini") and "maxOutputTokens" not in gc:
         gc["maxOutputTokens"] = 262144
     request["generationConfig"] = gc
-    conv = conversation_id or _conversation_id(params, messages)
+    conv = conversation_id or _conversation_id(params, raw_messages)
     if turn is None:
         turn = conv_turn(conv, upstream_model)
     cascade, trajectory, step = turn["cascade"], turn["trajectory"], turn["step"]
     # sessionId is fnv1a64 of the cascade id, confirmed by computing the captured value.
     request["sessionId"] = identity.session_id(cascade)
-    request["labels"] = identity.labels(
-        cascade, trajectory, step, model=upstream_model,
-        last_execution_id=turn["last_execution_id"],
-        inbound_edges=identity.inbound_edges(cascade, step),
-        used_claude=turn["used_claude"])
+    flags = _provider_flags(meta.get("model_provider"))
+    label_kw = {
+        "model": upstream_model,
+        "inbound_edges": identity.inbound_edges(cascade, step),
+        "used_claude": flags[0] if flags else turn["used_claude"],
+    }
+    if flags:
+        label_kw["non_gemini"] = flags[1]
+    if meta.get("model_enum"):
+        label_kw["model_enum"] = meta["model_enum"]
+    if raw_messages is not None:
+        metrics = identity.turn_metrics(raw_messages)
+        label_kw["request_n"] = metrics["n"]
+        label_kw["step_index"] = max(metrics["s"] - 1, 0)
+        if metrics["e"] > 0:
+            label_kw["last_execution_id"] = identity.execution_id(cascade, metrics["e"] - 1)
+        body_step = metrics["s"]
+    else:
+        label_kw["last_execution_id"] = turn["last_execution_id"]
+        body_step = step
+    request["labels"] = identity.labels(cascade, trajectory, step, **label_kw)
     if continuation_token:
         request["continuationToken"] = str(continuation_token)
     body = {"project": project or PROJECT,
-            "requestId": request_id or identity.request_id(cascade=cascade, trajectory=trajectory, step=step),
+            "requestId": request_id or identity.request_id(cascade=cascade, trajectory=trajectory, step=body_step),
             "request": request, "model": upstream_model, "userAgent": "antigravity", "requestType": "agent"}
     if user_prompt_id:
         # BAIC leg only: the app writes this field on the business_licensed_enterprise
@@ -1817,7 +1962,7 @@ class Handler(BaseHTTPRequestHandler):
             if _baic:
                 # The app hashes the trajectory id with this turn's execution id.
                 prompt_id = identity.prompt_id(req["request"]["labels"]["trajectory_id"],
-                                               req["request"]["labels"]["last_execution_id"])
+                                               req["request"]["labels"].get("last_execution_id", ""))
                 req["userPromptId"] = prompt_id
             meta = {
                 "project": project,
@@ -2053,4 +2198,6 @@ if __name__ == "__main__":
     threading.Thread(target=refresh_models, daemon=True).start()
     threading.Thread(target=_models_loop, daemon=True).start()
     threading.Thread(target=sig_prune, daemon=True).start()
+    import companion
+    companion.start()
     srv.serve_forever()

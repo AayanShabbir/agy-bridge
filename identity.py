@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -96,6 +97,25 @@ def conversation_ids(conversation_id):
     return cascade, trajectory, count + 1
 
 
+_MS_LOCK = threading.Lock()
+_MS_LAST = 0
+
+
+def _epoch_ms():
+    """Unix milliseconds, bumped so two turns in the same millisecond stay distinct.
+
+    The last requestId segment is the message step S, which does not move when
+    the same turn is retried, so the clock field has to.
+    """
+    global _MS_LAST
+    ms = int(time.time() * 1000)
+    with _MS_LOCK:
+        if ms <= _MS_LAST:
+            ms = _MS_LAST + 1
+        _MS_LAST = ms
+    return ms
+
+
 def request_id(conversation_id=None, cascade=None, trajectory=None, step=None):
     """Body requestId: `agent/<cascade>/<epoch_ms>/<trajectory>/<step>`.
 
@@ -104,7 +124,7 @@ def request_id(conversation_id=None, cascade=None, trajectory=None, step=None):
     """
     if cascade is None or trajectory is None:
         cascade, trajectory, step = conversation_ids(conversation_id)
-    return f"agent/{cascade}/{int(time.time() * 1000)}/{trajectory}/{step if step is not None else 0}"
+    return f"agent/{cascade}/{_epoch_ms()}/{trajectory}/{step if step is not None else 0}"
 
 
 def inbound_edges(cascade, step):
@@ -118,16 +138,88 @@ def inbound_edges(cascade, step):
     return f"1={cascade}@{int(step) - 1}|{cascade}"
 
 
-def labels(cascade, trajectory, step, model="", last_execution_id=None,
-           inbound_edges=None, used_claude=None):
-    """request.labels: the twelve-key block the app attaches to every turn.
+def _message_text(msg):
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        bits = []
+        for part in content:
+            if isinstance(part, str):
+                bits.append(part)
+            elif isinstance(part, dict) and (part.get("type") in (None, "text")) and "text" in part:
+                bits.append(part.get("text") or "")
+        return "".join(bits)
+    return ""
 
-    Values are derived, not copied. `inbound_edges` is the app's conversation
-    graph, which the bridge does not maintain, so it reports an empty edge list.
+
+def _user_has_tool_result(msg):
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(isinstance(p, dict) and p.get("type") in ("tool_result", "function_response") for p in content)
+
+
+def _user_has_payload(msg):
+    content = msg.get("content")
+    if isinstance(content, str):
+        return bool(content)
+    return isinstance(content, list) and bool(content)
+
+
+def turn_metrics(messages):
+    """N assistant count, S user-non-tool + assistant + tool steps, E user-request index.
+
+    E is the 0-based index of the latest user message that carries text and no
+    tool result. System and developer messages are not steps.
+    """
+    n = s = requests = 0
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role in ("system", "developer"):
+            continue
+        if role == "assistant":
+            n += 1
+            s += 1
+        elif role == "tool":
+            s += 1
+        elif role == "user":
+            if _user_has_tool_result(msg):
+                s += 1
+            elif _message_text(msg).strip() or _user_has_payload(msg):
+                s += 1
+                if _message_text(msg).strip():
+                    requests += 1
+    return {"n": n, "s": s, "e": max(requests - 1, 0)}
+
+
+def execution_id(cascade, e):
+    """uuidOf('execution:'+cascade+':'+e): sha256 prefix with UUIDv4 version bits."""
+    raw = hashlib.sha256(f"execution:{cascade}:{e}".encode("utf-8")).digest()[:16]
+    blob = bytearray(raw)
+    blob[6] = (blob[6] & 0x0F) | 0x40
+    blob[8] = (blob[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(blob)))
+
+
+def labels(cascade, trajectory, step, model="", last_execution_id=None,
+           inbound_edges=None, used_claude=None, model_enum=None, non_gemini=None,
+           request_n=None, step_index=None):
+    """request.labels: the app's label block, including trajectory_source and inbound_edges.
+
+    `request_n` / `step_index` override the store step when the caller counted
+    the message history. The execution id is omitted when `request_n` is set and
+    no id is supplied (first user request, E == 0).
     """
     low = (model or "").lower()
     if used_claude is None:
         used_claude = "claude" in low
+    if non_gemini is None:
+        non_gemini = not low.startswith("gemini")
+    n = step if request_n is None else request_n
+    idx = step if step_index is None else step_index
     # Every label is a string on the wire (the app sends "241" and "true"): the
     # field is a proto map<string,string>, and an int here is a 400.
     def flag(b):
@@ -137,15 +229,18 @@ def labels(cascade, trajectory, step, model="", last_execution_id=None,
         "root_cascade_id": cascade,
         "trajectory_id": trajectory,
         "trajectory_source": TRAJECTORY_SOURCE,
-        "request_id": f"{trajectory}-{step}",
-        "last_execution_id": last_execution_id or str(uuid.uuid4()),
-        "last_step_index": str(step),
+        "request_id": f"{trajectory}-{n}",
+        "last_step_index": str(idx),
         "inbound_edges": "[]" if inbound_edges is None else inbound_edges,
         "used_claude": flag(used_claude),
         "used_claude_conservative": flag(used_claude),
-        "used_non_gemini_model": flag(not low.startswith("gemini")),
+        "used_non_gemini_model": flag(non_gemini),
     }
-    enum = MODEL_ENUMS.get(model)
+    if request_n is None:
+        out["last_execution_id"] = last_execution_id or str(uuid.uuid4())
+    elif last_execution_id:
+        out["last_execution_id"] = last_execution_id
+    enum = model_enum or MODEL_ENUMS.get(model)
     if enum:
         out["model_enum"] = enum
     return out

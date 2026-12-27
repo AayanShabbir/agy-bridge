@@ -32,8 +32,14 @@ class ConversationStateTests(unittest.TestCase):
         l1, l2 = r1["request"]["labels"], r2["request"]["labels"]
         self.assertEqual(l1["cascade_id"], l2["cascade_id"])
         self.assertEqual(l1["root_cascade_id"], l2["root_cascade_id"])
-        self.assertEqual(l1["last_step_index"], "1")
-        self.assertEqual(l2["last_step_index"], "2")
+        # Labels follow the message list (one user turn → index 0), not the store.
+        self.assertEqual(l1["last_step_index"], "0")
+        self.assertEqual(l2["last_step_index"], "0")
+        con = sqlite3.connect(bridge._CONV_DB)
+        try:
+            self.assertEqual(con.execute("SELECT step FROM conv").fetchone()[0], 2)
+        finally:
+            con.close()
         # sessionId is fnv1a64 of the cascade, so it must not move either.
         self.assertEqual(r1["request"]["sessionId"], r2["request"]["sessionId"])
         # requestId embeds the same cascade it labels.
@@ -57,8 +63,8 @@ class ConversationStateTests(unittest.TestCase):
         a, b = self._turn(conv="a"), self._turn(conv="b")
         self.assertNotEqual(a["request"]["labels"]["cascade_id"],
                             b["request"]["labels"]["cascade_id"])
-        self.assertEqual(a["request"]["labels"]["last_step_index"], "1")
-        self.assertEqual(b["request"]["labels"]["last_step_index"], "1")
+        self.assertEqual(a["request"]["labels"]["last_step_index"], "0")
+        self.assertEqual(b["request"]["labels"]["last_step_index"], "0")
 
     def test_every_label_is_a_string_and_ids_are_well_formed(self):
         r = self._turn()
@@ -66,7 +72,7 @@ class ConversationStateTests(unittest.TestCase):
         self.assertTrue(all(isinstance(v, str) for v in lab.values()), lab)
         self.assertTrue(UUID36.match(lab["cascade_id"]))
         self.assertTrue(UUID36.match(lab["trajectory_id"]))
-        self.assertTrue(UUID36.match(lab["last_execution_id"]))
+        self.assertNotIn("last_execution_id", lab)
 
     def test_state_survives_a_new_process(self):
         r1 = self._turn()
@@ -74,7 +80,11 @@ class ConversationStateTests(unittest.TestCase):
             r2 = self._turn()  # same DB file, fresh lock == fresh process view
         self.assertEqual(r1["request"]["labels"]["cascade_id"],
                          r2["request"]["labels"]["cascade_id"])
-        self.assertEqual(r2["request"]["labels"]["last_step_index"], "2")
+        con = sqlite3.connect(bridge._CONV_DB)
+        try:
+            self.assertEqual(con.execute("SELECT step FROM conv").fetchone()[0], 2)
+        finally:
+            con.close()
 
 
 class ConversationDbSpeedTests(unittest.TestCase):

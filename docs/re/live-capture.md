@@ -141,3 +141,37 @@ the 18 tool declarations, which are agent-session state rather than protocol.
 - Capture gap: no live MITM capture of a 2.43.1 request was performed. The
   `cl=1051944599` value is taken from binary build metadata, not observed on the
   wire.
+
+## 2.43.1 gap analysis
+
+Closed in this change, from the public protocol reference, without replacing
+what the 2.40 capture already proved (sessionId stays signed fnv1a64 of the
+cascade id; labels still carry trajectory_source and inbound_edges; header set
+and transport are unchanged):
+
+- Catalog metadata: `fetchAvailableModels` now keeps each model's `model` enum,
+  `maxOutputTokens` and `modelProvider`, plus top-level `mqueryModelIds`.
+  `build_request` uses them, and falls back to the static enum and the 262144
+  Gemini cap when the catalog has no row.
+- Turn counters from the message list: `labels.request_id` uses the assistant
+  count N, `last_step_index` is S-1, `last_execution_id` is the previous user
+  request's execution id and is omitted when E is 0, and the body `requestId`
+  last segment is S.
+- The last plain-text user turn is wrapped in `<USER_REQUEST>` plus
+  `<ADDITIONAL_METADATA>` with the local time. Images and tool results are not.
+- App presence: `companion.py`, started from `run_bridge.py`, sends the startup
+  sequence (prod and daily `loadCodeAssist`, userinfo, fetchUserInfo,
+  fetchAdminControls, quota, listExperiments, cascadeNuxes, fetchConfig) and
+  then polls nux / userinfo / experiments. A new conversation id fires
+  `writeTrajectoryAcls` without blocking generation. HTTP 403 TOS_VIOLATION
+  stops the loop.
+
+Still open:
+
+- clearcut telemetry upload
+- title checkpoint request
+- official tool schemas
+- system prompt identity
+- OAuth PKCE provenance
+- TOS is account-level policy, not request shape
+

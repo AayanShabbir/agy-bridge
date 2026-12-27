@@ -208,7 +208,9 @@ class RequestMappingTests(unittest.TestCase):
     def test_conversation_roles_and_parts(self):
         contents = self.build()["request"]["contents"]
         self.assertEqual([c["role"] for c in contents], ["user", "model", "user"])
-        self.assertEqual(contents[0]["parts"], [{"text": "hi"}])
+        text = contents[0]["parts"][0]["text"]
+        self.assertTrue(text.startswith("<USER_REQUEST>\nhi\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"), text)
+        self.assertRegex(text, r"The current local time is: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}\.\n</ADDITIONAL_METADATA>$")
         self.assertEqual(contents[1]["parts"], [{"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}])
         fr = contents[2]["parts"][0]["functionResponse"]
         self.assertEqual(fr["name"], "get_weather")
@@ -1031,7 +1033,7 @@ class ChatCompletionBehaviorTests(unittest.TestCase):
         pid = seen["body"]["userPromptId"]
         labels = seen["body"]["request"]["labels"]
         self.assertEqual(pid, bridge.identity.prompt_id(labels["trajectory_id"],
-                                                        labels["last_execution_id"]))
+                                                        labels.get("last_execution_id", "")))
         # The request id lives in the body; the BAIC leg still adds its prompt-id header.
         self.assertIn("X-Aicode-Prompt-Id", seen["headers"])
         self.assertNotIn("Request_id", seen["headers"])
@@ -1063,7 +1065,9 @@ class Phase2ReliabilityTests(unittest.TestCase):
             req["systemInstruction"],
             {"role": "user", "parts": [{"text": "Sys rule.\n\nDev rule.\n\nDev part 2."}]},
         )
-        self.assertEqual(req["contents"], [{"role": "user", "parts": [{"text": "hello"}]}])
+        text = req["contents"][0]["parts"][0]["text"]
+        self.assertTrue(text.startswith("<USER_REQUEST>\nhello\n</USER_REQUEST>\n"), text)
+        self.assertIn("</ADDITIONAL_METADATA>", text)
 
     def test_consecutive_assistant_messages_coalesce_while_user_turns_stay_separate(self):
         msgs = [
@@ -1746,7 +1750,7 @@ class WireParityTests(unittest.TestCase):
         self.assertEqual(sorted(req), ["model", "project", "request", "requestId", "requestType", "userAgent"])
         self.assertEqual(sorted(req["request"]["labels"]), sorted([
             "cascade_id", "root_cascade_id", "trajectory_id", "trajectory_source", "request_id",
-            "last_execution_id", "last_step_index", "model_enum", "inbound_edges",
+            "last_step_index", "model_enum", "inbound_edges",
             "used_claude", "used_claude_conservative", "used_non_gemini_model",
         ]))
         self.assertEqual(req["request"]["labels"]["model_enum"], "MODEL_PLACEHOLDER_M533")
