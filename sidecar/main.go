@@ -95,14 +95,15 @@ func main() {
 		return
 	}
 
-	// The app offers only http/1.1 on the CloudCode path (live capture), so the
-	// sidecar must not offer h2: ALPN is part of the handshake fingerprint.
-	tr := &http.Transport{
-		ForceAttemptHTTP2:   false,
-		MaxIdleConnsPerHost: 2,
-		TLSHandshakeTimeout: 10 * time.Second,
-		TLSClientConfig:     &tls.Config{NextProtos: []string{"http/1.1"}},
-	}
+	// Official http1Transport: http.DefaultTransport clone, our dialer, no proxy,
+	// ALPN http/1.1 only, every idle connection kept per host.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.DialContext = upstreamDialer().DialContext
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	tr.MaxIdleConnsPerHost = tr.MaxIdleConns
 	if *insecure {
 		tr.TLSClientConfig.InsecureSkipVerify = true
 	}

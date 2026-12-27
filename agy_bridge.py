@@ -28,6 +28,7 @@ from datetime import datetime
 import atexit, base64, gzip, hashlib, hmac, http.client, importlib.util, io, ipaddress, json, os, re, shutil, socket, sqlite3, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import app_prompt
 import identity
 from agy_tool_schema import (
     claude_safe_schema as _claude_safe_schema,
@@ -147,6 +148,7 @@ def _catalog_entry(entry):
         "model_enum": entry.get("model") or "",
         "max_output_tokens": int(cap) if cap else None,
         "model_provider": entry.get("modelProvider") or "",
+        "display_name": entry.get("displayName") or "",
     }
 
 
@@ -812,8 +814,14 @@ def _cloud_post_raw(path, body_bytes, headers=None, timeout=30):
         _pool_put(conn)
     return resp.status, resp.reason, resp.headers, raw
 
+def encode_json(obj):
+    """Upstream JSON body: compact, or spaced like protojson when the build is odd."""
+    raw = json.dumps(obj, separators=(",", ":")).encode()
+    return identity.space_json(raw) if identity.spaced_json() else raw
+
+
 def _cloud_post(path, payload, headers=None, timeout=30):
-    body = json.dumps(payload, separators=(",", ":")).encode() if not isinstance(payload, (bytes, bytearray)) else bytes(payload)
+    body = encode_json(payload) if not isinstance(payload, (bytes, bytearray)) else bytes(payload)
     hdrs = {"User-Agent": UA, "Content-Type": "application/json"}
     if headers:
         hdrs.update(headers)
@@ -1261,7 +1269,7 @@ def _with_continuation(payload, token):
     if not isinstance(req, dict):
         req = obj["request"] = {}
     req["continuationToken"] = token
-    return json.dumps(obj, separators=(",", ":")).encode()
+    return encode_json(obj)
 
 
 def stream_frames_with_resume(resp, payload, meta, max_resume=1):
@@ -1637,13 +1645,13 @@ def conv_turn(key, model, messages=None, project=None):
                 "last_execution_id": str(uuid.uuid4()), "used_claude": _is_claude(model)}
 
 
-def wrap_user_text(text, now=None):
+def wrap_user_text(text, now=None, first=False, model_display=""):
     """App wrapper around one plain user turn. `now` keeps tests off the clock."""
     if not isinstance(text, str) or text.startswith("<USER_REQUEST>"):
         return text
     when = now if isinstance(now, datetime) else datetime.now().astimezone()
     stamp = when.isoformat(timespec="seconds")
-    return (
+    out = (
         "<USER_REQUEST>\n"
         f"{text}\n"
         "</USER_REQUEST>\n"
@@ -1651,6 +1659,15 @@ def wrap_user_text(text, now=None):
         f"The current local time is: {stamp}.\n"
         "</ADDITIONAL_METADATA>"
     )
+    if first and model_display:
+        out += (
+            "\n<USER_SETTINGS_CHANGE>\n"
+            f"The user changed setting `Model Selection` from None to {model_display}. "
+            "No need to comment on this change if the user doesn't ask about it. "
+            "If reporting what model you are, please use a human readable name instead of the exact string.\n"
+            "</USER_SETTINGS_CHANGE>"
+        )
+    return out
 
 
 def _plain_user_text(msg):
@@ -1676,7 +1693,7 @@ def _plain_user_text(msg):
     return "\n".join(bits)
 
 
-def wrap_last_user_message(messages, now=None):
+def wrap_last_user_message(messages, now=None, first=False, model_display=""):
     """Wrap only the last plain-text user message. Earlier turns and images stay as sent."""
     if not messages:
         return messages
@@ -1691,7 +1708,7 @@ def wrap_last_user_message(messages, now=None):
         return messages
     out = list(messages)
     new = dict(messages[idx])
-    new["content"] = wrap_user_text(text, now=now)
+    new["content"] = wrap_user_text(text, now=now, first=first, model_display=model_display)
     out[idx] = new
     return out
 
@@ -1700,9 +1717,16 @@ def build_request(model, messages, tools, tool_choice, stream, request_id, param
                   continuation_token=None, user_prompt_id=None, credit_types=None, conversation_id=None,
                   turn=None, now=None):
     raw_messages = messages
+    _turn_meta = _catalog_meta(MODEL_ALIASES.get(model, model)) or {}
     # Conversation id is a digest of the first turn; wrap after that so the clock cannot split a session.
-    mapped = wrap_last_user_message(raw_messages, now=now) if raw_messages else raw_messages
+    _tm = identity.turn_metrics(raw_messages) if raw_messages else {"n": 0, "e": 0}
+    _first = _tm["n"] == 0 and _tm["e"] == 0
+    mapped = wrap_last_user_message(raw_messages, now=now, first=_first,
+                                    model_display=_turn_meta.get("display_name") or model) if raw_messages else raw_messages
     contents, system_parts, cc_tools = map_messages(mapped or [], tools, tool_choice, model=model)
+    _app_prompt = app_prompt.prompt_text()
+    if _app_prompt:
+        system_parts = [_app_prompt] + system_parts
     request = {"contents": contents}
     if system_parts:
         request["systemInstruction"] = {"role": "user", "parts": [{"text": "\n\n".join(system_parts)}]}
@@ -1979,7 +2003,7 @@ class Handler(BaseHTTPRequestHandler):
                 _STATS['errors'] += 1
             self._json(502, {"error": {"message": f"request build: {e}", "type": "upstream_error"}})
             return
-        payload = json.dumps(req, separators=(",", ":")).encode()
+        payload = encode_json(req)
         if os.path.exists(DUMP_SENTINEL):
             try:
                 os.makedirs(DUMP_DIR, exist_ok=True)
@@ -2007,7 +2031,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     _degrade_tool_parts(req)  # in place: a rebuild re-runs conv_turn
                     logerr("retrying with degraded tool parts (unsigned history)")
-                    payload = json.dumps(req, separators=(",", ":")).encode()
+                    payload = encode_json(req)
                     resp = call_upstream(payload, meta=meta)
                 except urllib.error.HTTPError as e2:
                     with _STATS_LOCK:

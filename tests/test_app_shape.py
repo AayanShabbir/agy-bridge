@@ -428,5 +428,47 @@ class CompanionTests(unittest.TestCase):
             start.assert_not_called()
 
 
+class AppPromptAndSpacingTests(unittest.TestCase):
+    def test_space_json_matches_protojson_rule(self):
+        self.assertEqual(identity.space_json(b'{"a":"x,y","b":[1,2]}'),
+                         b'{"a":"x,y", "b":[1, 2]}')
+        self.assertTrue(identity.spaced_json({"AGY_BRIDGE_BUILD": "1051944599"}))
+        self.assertFalse(identity.spaced_json({"AGY_BRIDGE_BUILD": "1047352452"}))
+
+    def test_encode_json_follows_build_parity(self):
+        obj = {"k": 1, "arr": [1, 2]}
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_BUILD": "100"}):
+            self.assertEqual(bridge.encode_json(obj), b'{"k":1,"arr":[1,2]}')
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_BUILD": "101"}):
+            self.assertEqual(bridge.encode_json(obj), b'{"k":1, "arr":[1, 2]}')
+
+    def test_app_prompt_modes(self):
+        import app_prompt
+        self.assertEqual(app_prompt.prompt_text({"AGY_BRIDGE_APP_PROMPT": "off"}), "")
+        self.assertTrue(app_prompt.prompt_text({}).startswith("<identity>\nYou are Antigravity"))
+        medium = app_prompt.prompt_text({"AGY_BRIDGE_APP_PROMPT": "medium"})
+        self.assertIn("<guidelines>", medium)
+        self.assertIn("<communication_style>", medium)
+
+    def test_build_request_prefixes_identity_and_turn_settings(self):
+        msgs = [{"role": "user", "content": "hello"}]
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_APP_PROMPT": "identity"}):
+            req = bridge.build_request("gemini-4-neon-high", msgs, None, None, False, "req-x",
+                                       now=datetime(2026, 10, 14, 14, 47, 22, tzinfo=timezone.utc))["request"]
+        sys_text = req["systemInstruction"]["parts"][0]["text"]
+        self.assertTrue(sys_text.startswith("<identity>\nYou are Antigravity"))
+        text = req["contents"][0]["parts"][0]["text"]
+        self.assertIn("<USER_SETTINGS_CHANGE>", text)
+        self.assertIn("`Model Selection` from None to gemini-4-neon-high", text)
+        self.assertTrue(text.endswith("</USER_SETTINGS_CHANGE>"))
+
+        msgs2 = msgs + [{"role": "assistant", "content": "hi"}, {"role": "user", "content": "again"}]
+        with mock.patch.dict(os.environ, {"AGY_BRIDGE_APP_PROMPT": "off"}):
+            req2 = bridge.build_request("gemini-4-neon-high", msgs2, None, None, False, "req-y",
+                                        now=datetime(2026, 10, 14, 14, 47, 22, tzinfo=timezone.utc))["request"]
+        self.assertNotIn("systemInstruction", req2)
+        self.assertNotIn("<USER_SETTINGS_CHANGE>", req2["contents"][-1]["parts"][0]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -263,7 +263,7 @@ def _title_send(cascade, messages, project):
     }
     token = agy_bridge.get_access_token()
     hdrs = identity.headers(token, proj)
-    raw = json.dumps(body, separators=(",", ":")).encode()
+    raw = agy_bridge.encode_json(body)
     resp = agy_bridge._cloud_stream(TITLE_PATH, raw, headers=hdrs, timeout=30)
     try:
         while resp.read(65536):

@@ -174,10 +174,25 @@ and transport are unchanged):
   (source 2747) to `https://play.googleapis.com/log` over HTTP/2 every 5s.
   2xx and ordinary 4xx drop the batch; connection errors, 408, 429 and 5xx keep it.
 
+- JSON spacing: upstream bodies go through `identity.space_json` when the build
+  changelist is odd (1051944599), matching protojson's structural-comma space.
+- System prompt: `app_prompt.py` carries the official 2.39.0 `identity` section
+  by default (`AGY_BRIDGE_APP_PROMPT=off|identity|medium`; medium adds
+  `guidelines` and `communication_style`), prefixed ahead of the caller's system
+  prompt. Source text: `docs/re/official-prompt-2.39.0.txt`. The first user turn
+  also gets the `<USER_SETTINGS_CHANGE>` block with the catalog display name.
+- Transport: the Go sidecar now clones `http.DefaultTransport` (90s idle, 100
+  idle per host), uses the app dialer (30s dial, keepalive idle 30s / interval
+  5s / count 3, Linux TCP_USER_TIMEOUT 45s), disables h2 via empty `TLSNextProto`
+  and ALPN `http/1.1`. ClientHello bytes are unchanged (verified against the
+  previous sidecar capture), and the 32KB read buffer already matched.
+
 Still open:
 
 - official tool schemas
-- system prompt identity
 - OAuth PKCE provenance
+- clearcut field 36 / shared extras / full session event list
 - TOS is account-level policy, not request shape
+- the public 2.34 clone sends `streamGenerateContent` chunked; our 2.40 live
+  capture saw Content-Length, so we keep Content-Length
 

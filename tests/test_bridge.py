@@ -202,8 +202,9 @@ class RequestMappingTests(unittest.TestCase):
         self.assertEqual(req["requestId"], "req-1")
 
     def test_system_message_becomes_system_instruction(self):
-        inner = self.build()["request"]
-        self.assertEqual(inner["systemInstruction"]["parts"], [{"text": "Be brief."}])
+        text = self.build()["request"]["systemInstruction"]["parts"][0]["text"]
+        self.assertTrue(text.startswith("<identity>\nYou are Antigravity"), text)
+        self.assertTrue(text.endswith("\n\nBe brief."), text[-40:])
 
     def test_conversation_roles_and_parts(self):
         contents = self.build()["request"]["contents"]
@@ -448,7 +449,7 @@ class Phase1AndRound2Tests(unittest.TestCase):
              mock.patch.object(bridge, "_pool_put"):
             bridge._cloud_post("/small", {"k": 1, "arr": [1, 2]})
             _, small_body, small_hdrs = captured[-1]
-            self.assertEqual(small_body, b'{"k":1,"arr":[1,2]}')
+            self.assertEqual(small_body, b'{"k":1, "arr":[1, 2]}')
             self.assertNotIn("Content-Encoding", small_hdrs)
 
             big = {"blob": "a" * 2048}
@@ -1061,10 +1062,9 @@ class Phase2ReliabilityTests(unittest.TestCase):
             {"role": "user", "content": "hello"},
         ]
         req = bridge.build_request("gemini-4-neon-high", msgs, None, None, False, "req-dev")["request"]
-        self.assertEqual(
-            req["systemInstruction"],
-            {"role": "user", "parts": [{"text": "Sys rule.\n\nDev rule.\n\nDev part 2."}]},
-        )
+        text = req["systemInstruction"]["parts"][0]["text"]
+        self.assertTrue(text.startswith("<identity>\nYou are Antigravity"), text)
+        self.assertTrue(text.endswith("\n\nSys rule.\n\nDev rule.\n\nDev part 2."), text[-60:])
         text = req["contents"][0]["parts"][0]["text"]
         self.assertTrue(text.startswith("<USER_REQUEST>\nhello\n</USER_REQUEST>\n"), text)
         self.assertIn("</ADDITIONAL_METADATA>", text)

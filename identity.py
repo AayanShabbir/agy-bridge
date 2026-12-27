@@ -17,6 +17,36 @@ DEFAULT_APP_VERSION = "2.43.1"
 # The 2.43.1 hub build token from language_server build metadata
 # ("changelist 1051944599 with baseline 1049832763"); the literal appears 5x.
 DEFAULT_BUILD = "1051944599"
+
+
+def app_build(env=None):
+    env = os.environ if env is None else env
+    return (env.get("AGY_BRIDGE_BUILD") or DEFAULT_BUILD).strip()
+
+
+def spaced_json(env=None):
+    """Go protojson space the build's changelist parity selects (detrand)."""
+    build = app_build(env)
+    return build.isdigit() and int(build) % 2 == 1
+
+
+def space_json(data):
+    """Insert a space after each structural comma, leaving string bytes untouched."""
+    out = bytearray()
+    quoted = escaped = False
+    for b in data:
+        out.append(b)
+        if escaped:
+            escaped = False
+        elif quoted and b == 0x5C:
+            escaped = True
+        elif b == 0x22:
+            quoted = not quoted
+        elif not quoted and b == 0x2C:
+            out.append(0x20)
+    return bytes(out)
+
+
 FALLBACK_UA = "antigravity/cli/1.4.0 (aidev_client; os_type=darwin; arch=arm64)"
 PROMPT_ID_PREFIX = "antigravity/baic/prompt_id/v1"
 LABEL_PRODUCT_ID = "48c6cd67-05ce-4112-a170-ad8e0c7c136c"
