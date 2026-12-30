@@ -77,6 +77,7 @@ class TestSidecarPath(SidecarCase):
         local = os.path.join(REPO, "sidecar", "agy-sidecar")
         with mock.patch.dict(os.environ, {"AGY_BRIDGE_SIDECAR": ""}), \
              mock.patch.object(bridge.os.path, "isfile", side_effect=lambda p: p == local), \
+             mock.patch.object(bridge.os, "access", return_value=True), \
              mock.patch.object(bridge.shutil, "which") as which:
             self.assertEqual(bridge._sidecar_path(), local)
             which.assert_not_called()
