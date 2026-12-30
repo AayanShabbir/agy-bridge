@@ -5,8 +5,8 @@ No network, no credentials: the four transport funnels are stubbed with
 recorders and the request is built with a placeholder token. A difference is
 not an error; only a harness failure exits non-zero.
 
-    ~/.hermes/cache/scratch/.venv_pytest/bin/python tools/wire_diff.py
-    ~/.hermes/cache/scratch/.venv_pytest/bin/python tools/wire_diff.py --write
+    python tools/wire_diff.py
+    python tools/wire_diff.py --write
 """
 import json
 import os

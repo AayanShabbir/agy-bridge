@@ -2,7 +2,7 @@
 
 **Source:** local Antigravity 2.40.0 app bundle on macOS (arm64), extracted `app.asar` and `language_server` Mach-O.
 **Method:** REA CLI `rea-agents@6.7.0` (JS/ASAR) + native `sed/grep/strings/otool/go version -m` + `security` keychain metadata query.
-**Note on mcphub REA:** the mcphub REA server runs on the Linux `veta` host (`/usr/bin/ls` opens as ELF there) and cannot see this Mac's `/Applications` tree, so REA was run locally on the same artifacts. No secret values are recorded here.
+**Note on REA:** the REA server runs on a Linux host (`/usr/bin/ls` opens as ELF there) and cannot see this Mac's `/Applications` tree, so REA was run locally on the same artifacts. No secret values are recorded here.
 **Boundary:** this maps the protocol to understand it. It does not embed the app's OAuth client secret anywhere in the repo.
 
 ---

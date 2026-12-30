@@ -1,7 +1,7 @@
 # CCPA header map — producer, keys, and what reaches the wire
 
 Static analysis only. Binary `/Applications/Antigravity.app/Contents/Resources/bin/language_server`,
-scratch copy `/Users/aayan/.hermes/cache/scratch/agy-re/sym/ls_patched` (`__lrodata_gopcln` renamed
+scratch copy `<local-scratch>/agy-re/sym/ls_patched` (`__lrodata_gopcln` renamed
 `__gopclntab`), syms.json (198,929 functions), lldb via `lsdis.py`. Addresses are unslid Mach-O VAs.
 Closes `ccpa-headers.md` §Unresolved 1.
 

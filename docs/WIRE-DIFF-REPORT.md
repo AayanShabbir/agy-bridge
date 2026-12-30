@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-12
 **Repo state:** `main` @ `723a125` (wire-parity branch merged, 106 tests passing)
-**Bridge instance measured:** `AGY_BRIDGE_HOME=~/.config/agy-bridge-unified`, `AGY_BRIDGE_TOKEN_SOURCE=keychain`, `AGY_BRIDGE_PROJECT=veta-507321`, HTTP mode left at its code default (`auto` since 2026-12-12: h2 when httpx is installed, else 1.1).
+**Bridge instance measured:** `AGY_BRIDGE_HOME=~/.config/agy-bridge-unified`, `AGY_BRIDGE_TOKEN_SOURCE=keychain`, `AGY_BRIDGE_PROJECT=example-project`, HTTP mode left at its code default (`auto` since 2026-12-12: h2 when httpx is installed, else 1.1).
 
 Evidence labels: `[OBS]` observed live or executed; `[CODE]` read from app binary/Electron bundle or bridge source; `[INF]` inferred, not captured; `[UNK]` no evidence either way.
 
@@ -57,7 +57,7 @@ Body (657 bytes for the sample turn):
 
 ```json
 {
-  "project": "veta-507321",
+  "project": "example-project",
   "requestId": "req_vrtx_G4KkuxAfqeDMF27FfaHkJTuA",
   "request": {
     "contents": [{"role": "user", "parts": [{"text": "List the files in the repo root."}]}],
@@ -125,7 +125,7 @@ X-Jetski-Via-Remote-Control / -Transport / -User-Agent  (remote-control mode onl
 | 17 | `x-host-ide-version` | **not sent — inbound gRPC metadata only** | not sent | **no gap** (was a forgery signal) | — |
 | 18 | `x-host-browser-enabled` | **not sent — inbound gRPC metadata only** | not sent | **no gap** (was a forgery signal) | — |
 | 19 | Jetski trio | remote-control mode only | absent unless supplied | **correctly absent** | — |
-| 20 | `project` | `loadCodeAssist` result / tier-driven | `veta-507321` (env) | **different value, same field** | by project choice |
+| 20 | `project` | `loadCodeAssist` result / tier-driven | `example-project` (env) | **different value, same field** | by project choice |
 | 21 | `requestType` | `"agent"` `[INF]` | `"agent"` | **likely identical** | — |
 | 22 | `userPromptId` wrapper field | not sent by the app on this path (`ToRequestPayload` never sets it; `docs/re/ids-and-body-2.md` §4) | not sent by default; `AGY_BRIDGE_BAIC=1` emits it equal to the prompt-id header | **not sent by the app on this path; bridge gated off** | — |
 | 23 | `enabledCreditTypes` wrapper field | present, e.g. `GOOGLE_ONE_AI` `[CODE]` | now emitted from `AGY_BRIDGE_CREDIT_TYPES` (comma-separated), omitted when unset | **added**, opt-in | operator supplies the value |

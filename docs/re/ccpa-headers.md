@@ -1,7 +1,7 @@
 # CCPA request headers — definitive write-site table
 
 Static analysis only. Binary: `/Applications/Antigravity.app/Contents/Resources/bin/language_server`, scratch copy at
-`/Users/aayan/.hermes/cache/scratch/agy-re/sym/ls_patched` (`__lrodata_gopcln` renamed `__gopclntab` on the copy only).
+`<local-scratch>/agy-re/sym/ls_patched` (`__lrodata_gopcln` renamed `__gopclntab` on the copy only).
 Symbols: `sym/syms.json` (GoReSym, 198,929 UserFunctions + 13,603 StdFunctions), disassembly via
 `lsdis.py` (lldb, ADRP+ADD annotated). No app launch, no network, no instrumentation. Addresses are unslid Mach-O VAs.
 

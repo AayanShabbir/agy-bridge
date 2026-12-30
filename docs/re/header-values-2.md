@@ -1,7 +1,7 @@
 # Header values, pass 2 — resolved constants
 
 Static analysis only. Scratch copy of `/Applications/Antigravity.app/Contents/Resources/bin/language_server` at
-`~/.hermes/profiles/engineer/cache/scratch/agy-re2/ls.patched` (section `__lrodata_gopcln` renamed to `__gopclntab`
+`<local-scratch>/agy-re2/ls.patched` (section `__lrodata_gopcln` renamed to `__gopclntab`
 on the copy only). Symbol recovery reproduced this run:
 `GoReSym -t -d ls.patched` → 65,725,350 bytes JSON, `Version 1.28`, `go1.28-20261207-RC00`, 198,929 UserFunctions +
 13,603 StdFunctions. All addresses are unslid. Function boundaries below are GoReSym intervals, not guesses.

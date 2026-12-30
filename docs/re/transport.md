@@ -34,7 +34,7 @@ Exact bytes: `transport-probes/output/go-boring.bin` (+ `.txt` hexdump, `.json` 
 
 ## 2. Python ssl (OpenSSL) and curl_cffi
 
-`[OBS]` Python is `/Users/aayan/.hermes/cache/scratch/.venv_pytest/bin/python` 3.14.7 with OpenSSL 3.6.4. `curl_cffi` 0.17.1 was installed into a scratch venv (`/Users/aayan/.hermes/cache/scratch/.venv_transport`), never into the repo, and run with `impersonate="safari15_5"` against `https://localhost:<port>` (so SNI is present).
+`[OBS]` Python is `<local-scratch>/.venv_pytest/bin/python` 3.14.7 with OpenSSL 3.6.4. `curl_cffi` 0.17.1 was installed into a scratch venv (`<local-scratch>/.venv_transport`), never into the repo, and run with `impersonate="safari15_5"` against `https://localhost:<port>` (so SNI is present).
 
 | stack | raw sha256 | normalized sha256 | len |
 |---|---|---|---|
@@ -110,7 +110,7 @@ So: ALPN `h2` is reachable by httpx; pseudo-header order and `accept-encoding` p
 
 ## Probe inventory
 
-All under `/Users/aayan/code/agy-direct/docs/re/transport-probes/` (new `docs/re/` tree; nothing added to the Python package, tests, `requirements.txt`, or CI):
+All under `docs/re/transport-probes/` (new `docs/re/` tree; nothing added to the Python package, tests, `requirements.txt`, or CI):
 
 - `capture.py` — loopback TCP listener + ClientHello parser; writes `.bin`, `.txt` hexdump, `.json`.
 - `compare.py` — normalized hashes + markdown diff table.

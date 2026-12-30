@@ -8,7 +8,7 @@ Static analysis only. No app launch, no network, no modification of `/Applicatio
 2. In the copy only, patch the `LC_SEGMENT_64` section header at file offset `0x1f0`: section name `__lrodata_gopcln` → `__gopclntab` (16-byte field).
 3. `GoReSym -t -d <copy>` → parses. Output: `Version 1.28`, `Go 1.20` tabmeta, arm64/darwin, **198,929** functions recovered.
 
-GoReSym output: `/Users/aayan/.hermes/cache/scratch/agy-re/sym/syms.json`. Disassembly helper (lldb + ADRP/ADD resolver, annotates string literals and GoReSym function names): `/Users/aayan/.hermes/cache/scratch/agy-re/lsdis.py`. `go tool objdump` still produces nothing for this binary; all disassembly below is `lldb --batch disassemble` on the section-renamed copy.
+GoReSym output: `<local-scratch>/agy-re/sym/syms.json`. Disassembly helper (lldb + ADRP/ADD resolver, annotates string literals and GoReSym function names): `<local-scratch>/agy-re/lsdis.py`. `go tool objdump` still produces nothing for this binary; all disassembly below is `lldb --batch disassemble` on the section-renamed copy.
 
 ---
 
@@ -117,4 +117,4 @@ What is **unresolved**:
 
 ## Method and limitations
 
-`grep -abo` for byte offsets plus a full `__text` ADRP+ADD scan (917,446 ADRP sites, mapped to GoReSym function intervals) produced the string cross-references above. Confirmed: `X-Aicode-Prompt-Id` `0x103ad0343`, `X-Aicode-Request-Id` `0x103ae1f43`, `X-Aicode-Trajectory-Id` `0x103b13f0b`, `X-Aicode-Account-Track` `0x103b13e87`. Struct field offsets were read from store instructions; the mapping from a struct offset to a proto field name was **not** verified against the descriptor for the `0xc0` (`sessionId`) and `[opts+0x60]` slots. No call chain was executed; nothing here is runtime-observed. `go tool objdump` still returns nothing for this binary, so every instruction quoted is `lldb` static disassembly of the renamed copy. No secret values were read or written; the `~/.hermes/cache/scratch/agy-re/ls.strings` dump was not consumed.
+`grep -abo` for byte offsets plus a full `__text` ADRP+ADD scan (917,446 ADRP sites, mapped to GoReSym function intervals) produced the string cross-references above. Confirmed: `X-Aicode-Prompt-Id` `0x103ad0343`, `X-Aicode-Request-Id` `0x103ae1f43`, `X-Aicode-Trajectory-Id` `0x103b13f0b`, `X-Aicode-Account-Track` `0x103b13e87`. Struct field offsets were read from store instructions; the mapping from a struct offset to a proto field name was **not** verified against the descriptor for the `0xc0` (`sessionId`) and `[opts+0x60]` slots. No call chain was executed; nothing here is runtime-observed. `go tool objdump` still returns nothing for this binary, so every instruction quoted is `lldb` static disassembly of the renamed copy. No secret values were read or written; the `<local-scratch>/agy-re/ls.strings` dump was not consumed.

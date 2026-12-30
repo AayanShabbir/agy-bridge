@@ -258,7 +258,7 @@ _tok_refresh_lock = threading.Lock()
 # ---- Thought signature store (in-memory LRU + SQLite WAL) ----
 
 # Google requires a thoughtSignature on every functionCall round-trip, but OpenAI-format
-# clients (Hermes) don't know it exists. Cache signatures by tool_call id when we emit
+# clients don't know it exists. Cache signatures by tool_call id when we emit
 # them, and re-inject them when the client sends the tool result back. Transparent.
 SIG_CACHE = OrderedDict()
 SIG_CACHE_MAX = 4096

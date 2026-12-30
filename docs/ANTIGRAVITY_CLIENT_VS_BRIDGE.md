@@ -302,12 +302,12 @@ refresh_token=...
 4. Else, on a background refresh, call `POST /v1internal:loadCodeAssist` with `{}` and cache the returned `cloudaicompanionProject`.
 5. Else return the module constant `PROJECT = "aicode-consumers"`.
 
-`[BRIDGE]` The deployed instance sets `AGY_BRIDGE_PROJECT=veta-507321`. `/health` reports `project_source: "env"`. With the env set, the bridge does not call `loadCodeAssist` at all; the background `_project_loop` returns the env value and sleeps.
+`[BRIDGE]` The deployed instance sets `AGY_BRIDGE_PROJECT=example-project`. `/health` reports `project_source: "env"`. With the env set, the bridge does not call `loadCodeAssist` at all; the background `_project_loop` returns the env value and sleeps.
 
 `[BRIDGE]` `build_request()` puts the project in the body wrapper:
 
 ```json
-{"project": "veta-507321", "requestId": "req-...", "request": {...},
+{"project": "example-project", "requestId": "req-...", "request": {...},
  "model": "...", "userAgent": "antigravity", "requestType": "agent"}
 ```
 
@@ -420,7 +420,7 @@ It does **not** derive `X-Aicode-Account-Track`, `x-goog-sherlog-Link`, `X-Goog-
 | User-Agent | `antigravity/hub/2.40.0 … cl=5902526466359296` | same string after `bf2b9f6` | matches at header layer |
 | Correlation headers | full `X-Aicode-*` family | request, prompt, trajectory only | account-track and trace missing |
 | Quota header | `X-Goog-User-Project` capability | owned project only | sent for an owned project, omitted for `aicode-consumers` |
-| Project | `loadCodeAssist` result, tier-driven | env `veta-507321` or cached/`aicode-consumers` | different project selection logic |
+| Project | `loadCodeAssist` result, tier-driven | env `example-project` or cached/`aicode-consumers` | different project selection logic |
 | HTTP version | Go HTTP/2 | Python HTTP/1.1 | different transport fingerprint |
 | TLS fingerprint | Go `crypto/tls` | Python `ssl` | different JA3/JA4-class signature `[INF]` |
 | Body | native `GenerateContentRequest` | OpenAI→Gemini translation | different schema and content |
@@ -448,7 +448,7 @@ It does **not** derive `X-Aicode-Account-Track`, `x-goog-sherlog-Link`, `X-Goog-
 2. **Token acquisition.** The app performs an interactive PKCE flow and stores the token in Keychain. The bridge never logs in: it either reads the app's Keychain item read-only (opt-in) or a plaintext refresh-token file, then performs a refresh-token grant. The upstream sees a bearer token in both cases; the bridge still caches the access token in `token_cache.json`. On the tested account, generation after a successful refresh still returns `403` Terms-of-Service violation. That is account-level enforcement, not a client-identity failure.
 3. **Transport.** The app is a Go HTTP/2 client. The bridge is Python `http.client` HTTP/1.1. TLS version/cipher selection, ALPN, header order, and connection reuse differ. This is not visible in the JSON body, but it is visible at the connection layer.
 4. **Header completeness.** The bridge sends request, prompt, trajectory, `X-Cloudaicompanion-Trace-Id`, `x-host-ide-version`, and `x-host-browser-enabled`. The app also has account-track, sherlog, extension, and remote-control headers; those are emitted only when the operator supplies them in `AGY_BRIDGE_EXTRA_HEADERS`.
-5. **Project semantics.** The app’s `loadCodeAssist` reports `aicode-consumers` for the consumer tier, but the app’s actual quota attribution is tier/routing-dependent. The bridge’s env project `veta-507321` is a user-owned project that returns 200 body-only; it is not the value the app’s `loadCodeAssist` returns.
+5. **Project semantics.** The app’s `loadCodeAssist` reports `aicode-consumers` for the consumer tier, but the app’s actual quota attribution is tier/routing-dependent. The bridge’s env project `example-project` is a user-owned project that returns 200 body-only; it is not the value the app’s `loadCodeAssist` returns.
 6. **Body schema.** The app sends native `contents` / `systemInstruction` / `tools` / `generationConfig` fields. The bridge translates OpenAI messages and always injects a `thinkingConfig`; it does not reproduce the app’s full harness fields (`labels`, `safetySettings`, `cachedContent`, `sessionResumption`, etc.).
 7. **Startup call graph.** The app calls `loadCodeAssist` and `fetchAvailableModels` at startup and uses `jetski-webchannel` for remote control. The bridge with `AGY_BRIDGE_PROJECT` set calls only `fetchAvailableModels`; it never calls `loadCodeAssist` and never uses Jetski.
 8. **Local API.** The app’s local API is CSRF-gated and gRPC/Connect; the bridge is an OpenAI-compatible HTTP server with an optional static bearer key. The local API is not upstream traffic, but it changes the trust boundary.
@@ -465,7 +465,7 @@ It does **not** derive `X-Aicode-Account-Track`, `x-goog-sherlog-Link`, `X-Goog-
 - TLS/JA3/JA4 fingerprints of the app vs the bridge.
 - Whether the app uses HTTP/2 in all network conditions (proxy, VPN, corporate TLS inspection).
 - Whether `fetchAvailableModels` and `loadCodeAssist` calls are weighted in enforcement.
-- Whether the `veta-507321` project is valid for every account/tier, or only the tested personal token.
+- Whether the `example-project` project is valid for every account/tier, or only the tested personal token.
 
 ---
 
@@ -488,11 +488,11 @@ Caller does not have required permission to use project aicode-consumers
 | `claude-sonnet-5-5` | HTTP 200, `LIVE_CLAUDE_OK` |
 | `gemini-4-hydrogen-low` | HTTP 429, personal weekly quota exhausted |
 
-`[OBS]` The deployed `/health` reported `project: veta-507321`, `project_source: env`, and the app-shaped UA.
+`[OBS]` The deployed `/health` reported `project: example-project`, `project_source: env`, and the app-shaped UA.
 
 `[OBS]` The app lane itself showed TOS enforcement in its own log at multiple timestamps, including after successful logins. The bridge lane and the app lane are not the same enforcement path: the app uses the `884…` unified token and the app’s own `loadCodeAssist`; the bridge uses the personal `107…` token and an owned project.
 
-`[OBS]` The vetafleet account was TOS-blocked after the app-shaped identity work. That is a data point that the header/UA mimicry did not prevent enforcement on that account. It does not prove which signal triggered it.
+`[OBS]` The example-account account was TOS-blocked after the app-shaped identity work. That is a data point that the header/UA mimicry did not prevent enforcement on that account. It does not prove which signal triggered it.
 
 ---
 
@@ -512,9 +512,9 @@ Caller does not have required permission to use project aicode-consumers
 | Bridge uses Python HTTP/1.1 | `http.client.HTTPSConnection` | High |
 | Bridge sends only request/prompt/trajectory headers | `identity.headers()` | High |
 | Bridge omits `X-Goog-User-Project` | `identity.headers()` after `68109fa` | High |
-| Bridge uses `veta-507321` when env set | `get_project()`; live `/health` | High |
+| Bridge uses `example-project` when env set | `get_project()`; live `/health` | High |
 | Body-only owned project returns 200 | live probes | High |
-| Vetafleet TOS-blocked after identity work | user report; app log shows TOS enforcement | Medium (causal signal not isolated) |
+| Example account TOS-blocked after identity work | user report; app log shows TOS enforcement | Medium (causal signal not isolated) |
 
 ---
 
@@ -579,7 +579,7 @@ Body:
 
 ```json
 {
-  "project": "veta-507321",
+  "project": "example-project",
   "requestId": "req-...",
   "request": {
     "contents": [{"role": "user", "parts": [{"text": "..."}]}],
@@ -625,8 +625,8 @@ That is the depth of the gap: the bridge is close enough to work, and far enough
 
 ## 9. Source references
 
-- `/Users/aayan/Documents/Antigravity_Endpoint_Auth_Report.md` — full app RE report (sections 1–7 and evidence ledger).
-- `~/.hermes/cache/scratch/agy/verify/rea-app-token-findings.md` — keychain/token/project findings and the working project fix.
+- `<local-report>` — full app RE report (sections 1–7 and evidence ledger).
+- `<local-scratch>/agy/verify/rea-app-token-findings.md` — keychain/token/project findings and the working project fix.
 - `~/code/agy-direct/agy_bridge.py` — current bridge: project selection L86–123; catalog L134–165; auth L321–431; SSE/transport L433–726; mapping/build L839–992; local API L1041–1104; streaming/output L1234–1349.
 - `~/code/agy-direct/identity.py` — UA L18–29; headers L41–55; project cache L74–110.
 - `~/code/agy-direct/tests/test_identity.py`, `tests/test_bridge.py` — 80 tests passing at commit `68109fa`.
